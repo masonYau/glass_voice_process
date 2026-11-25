@@ -2,6 +2,9 @@
   glass-voice process <输入文件或目录...> -o <输出目录> [--method v3|v4|v5] [参数]
   glass-voice download-models [--only silero_vad pyannote_segmentation campplus mossformer2] [--dir 目录]
   glass-voice models            查看模型目录与状态
+  glass-voice transcribe <输入...> -o <输出目录> [--tracks-dir v4输出目录] [--composer rules|openai|transformers|omni]
+                                对话转写：原话（ASR）+ 场景/情绪/语气舞台说明，并逐字校验
+  glass-voice verify <稿.md> <稿.json>   重新校验（例如人工改过稿子之后）
 """
 from __future__ import annotations
 
@@ -67,8 +70,58 @@ def _cmd_process(a):
 
 
 def _cmd_download(a):
-    models.download(a.only, a.dir, overwrite=a.overwrite)
+    from .transcribe import models as tx_models
+    only = a.only or ["silero_vad", "pyannote_segmentation", "campplus"]
+    sep = [n for n in only if n in models.MODELS]
+    tx = [n for n in only if n in tx_models.ASR_MODELS]
+    if sep:
+        models.download(sep, a.dir, overwrite=a.overwrite)
+    if tx:
+        tx_models.download(tx, a.dir, overwrite=a.overwrite)
     return 0
+
+
+def _cmd_transcribe(a):
+    from .transcribe import Transcriber
+    kw = {}
+    if a.composer == "openai":
+        kw = {"base_url": a.llm_url, "model": a.llm_model}
+    elif a.composer in ("transformers", "omni"):
+        if not a.llm_model:
+            print("--composer transformers/omni 需要 --llm-model 本地模型目录", file=sys.stderr)
+            return 2
+        kw = {"model_path": a.llm_model}
+    sep = {"num_partners": a.num_partners} if a.num_partners else {}
+    t = Transcriber(a.model_dir, method=a.method, composer=a.composer, composer_kw=kw, emotion=a.emotion,
+                    punct=a.punct, num_threads=a.threads, scene=not a.no_scene, log=quiet if a.quiet else print,
+                    **sep)
+    files = list(iter_inputs(a.inputs))
+    if not files:
+        print("没有找到输入音频", file=sys.stderr)
+        return 2
+    bad = 0
+    for p in files:
+        print(f"== {p}")
+        r = t(p, tracks_dir=a.tracks_dir)
+        out = r.save(a.out, p.stem)
+        c = r.check
+        print(f"  原话校验：{'通过' if c['ok'] else '失败'}（{c['utterances']} 句，{c['checked_words']} 字/词，"
+              f"不确定 {c['uncertain_marks']} 处），用时 {r.meta['seconds']} s")
+        for e in c["errors"][:10]:
+            print("   ", e)
+        print(f"  已写出 {out['markdown']}")
+        bad += not c["ok"]
+    return 1 if bad else 0
+
+
+def _cmd_verify(a):
+    from pathlib import Path
+    from .transcribe import verify
+    md = Path(a.markdown).read_text(encoding="utf-8")
+    data = json.loads(Path(a.json).read_text(encoding="utf-8"))
+    c = verify(md, data["utterances"])
+    print(json.dumps(c, ensure_ascii=False, indent=1))
+    return 0 if c["ok"] else 1
 
 
 def _cmd_models(a):
@@ -77,6 +130,10 @@ def _cmd_models(a):
     for name, info in models.MODELS.items():
         ok = models.has_model(name, a.dir)
         print(f"  [{'✓' if ok else ' '}] {name:22s} {info.filename:34s} {info.license:11s} {info.note}")
+    from .transcribe import models as tx_models
+    for name, info in tx_models.ASR_MODELS.items():
+        ok = tx_models.path(name, a.dir, required=False) is not None
+        print(f"  [{'✓' if ok else ' '}] {name:22s} {info.subdir[:34]:34s} {info.note}")
     return 0
 
 
@@ -98,10 +155,35 @@ def main(argv=None):
     _add_config_args(p)
     p.set_defaults(func=_cmd_process)
     d = sub.add_parser("download-models", help="下载模型")
-    d.add_argument("--only", nargs="+", choices=list(models.MODELS), help="只下载这些（默认：silero_vad pyannote_segmentation campplus）")
+    from .transcribe.models import ASR_MODELS
+    d.add_argument("--only", nargs="+", choices=list(models.MODELS) + list(ASR_MODELS),
+                   help="只下载这些（默认：silero_vad pyannote_segmentation campplus；"
+                        "转写用 paraformer_zh sensevoice ced，可选 punct）")
     d.add_argument("--dir", help="模型目录")
     d.add_argument("--overwrite", action="store_true")
     d.set_defaults(func=_cmd_download)
+    t = sub.add_parser("transcribe", help="对话转写：原话 + 舞台说明 + 逐字校验")
+    t.add_argument("inputs", nargs="+", help="混合录音文件或目录")
+    t.add_argument("-o", "--out", default="outputs_transcript", help="输出目录")
+    t.add_argument("--tracks-dir", help="已有的 glass-voice process 输出目录（含 *_segments.csv 和分轨）；不给则现场跑分离")
+    t.add_argument("-m", "--method", choices=METHODS, default="v4", help="现场分离用的方法（默认 v4）")
+    t.add_argument("--num-partners", type=int, help="已知对话者人数")
+    t.add_argument("--composer", choices=["rules", "openai", "transformers", "omni"], default="rules",
+                   help="舞台说明作者：rules（默认）/ 本机 OpenAI 兼容接口 / 本地 transformers 文本模型 / Qwen2.5-Omni")
+    t.add_argument("--llm-url", default="http://127.0.0.1:11434/v1", help="openai：本机接口地址（只允许 localhost）")
+    t.add_argument("--llm-model", help="openai：模型名；transformers/omni：本地模型目录")
+    t.add_argument("--emotion", choices=["auto", "sensevoice", "emotion2vec"], default="auto")
+    t.add_argument("--punct", choices=["auto", "model", "sensevoice"], default="auto",
+                   help="标点来源：auto（有标点模型用模型，否则从 SenseVoice 对齐）")
+    t.add_argument("--no-scene", action="store_true", help="不做场景识别")
+    t.add_argument("--threads", type=int, default=4)
+    t.add_argument("--model-dir")
+    t.add_argument("-q", "--quiet", action="store_true")
+    t.set_defaults(func=_cmd_transcribe)
+    v = sub.add_parser("verify", help="重新校验转写稿的原话")
+    v.add_argument("markdown")
+    v.add_argument("json")
+    v.set_defaults(func=_cmd_verify)
     m = sub.add_parser("models", help="查看模型状态")
     m.add_argument("--dir")
     m.set_defaults(func=_cmd_models)

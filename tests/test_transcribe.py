@@ -1,0 +1,97 @@
+"""转写流程中不依赖模型的部分：分段、组稿、原话校验、大模型字段过滤。不使用任何录音。"""
+import numpy as np
+import pytest
+
+from glass_voice_process.transcribe import compose, timeline
+from glass_voice_process.transcribe.verify import verify
+from glass_voice_process.transcribe.asr import join_units, units
+from glass_voice_process.utils import Segment
+
+
+def _utt(uid, sp, s, e, text, uncertain=(), unit_times=None, descriptors=()):
+    u = timeline.Utterance(uid, sp, s, e, -30.0)
+    us = units(text)
+    u.asr = {"text": text, "raw": join_units(us), "units": us, "unit_times": unit_times or [],
+             "uncertain": list(uncertain), "agreement": 1.0, "empty": not us}
+    u.labels = {"emotion": {"label": "平静", "conf": None}, "events": [], "descriptors": list(descriptors)}
+    return u
+
+
+def test_units_and_join():
+    assert units("你好，Hello world！今天20度。") == ["你", "好", "hello", "world", "今", "天", "20", "度"]
+    assert join_units(["我", "用", "ok", "google", "啊"]) == "我用ok google啊"
+
+
+def test_build_merges_and_marks_overlap():
+    segs = [Segment(0.0, 1.0, "wearer", -20), Segment(1.2, 2.0, "wearer", -22),
+            Segment(1.7, 3.0, "partner_1", -45, overlap=0.1), Segment(5.0, 6.0, "partner_1", -45)]
+    tr = {"wearer": np.zeros(16000 * 7, np.float32), "partner_1": np.zeros(16000 * 7, np.float32)}
+    us = timeline.build(segs, tr)
+    assert [(u.speaker, u.start, u.end) for u in us] == [("wearer", 0.0, 2.0), ("partner_1", 1.7, 3.0),
+                                                         ("partner_1", 5.0, 6.0)]
+    assert us[0].overlap and us[1].overlap and not us[2].overlap
+
+
+def test_render_then_verify_passes_with_uncertain_and_pause():
+    a = _utt("u001", "wearer", 0, 3, "我们明天去吃火锅吧？",
+             uncertain=[{"unit_start": 6, "unit_end": 8, "paraformer": "火锅", "sensevoice": "火过"}],
+             unit_times=[0.1 * i for i in range(9)],
+             descriptors=[{"text": "迟疑，停顿 1.0 s", "t": 0.25, "conf": 0.5, "kind": "pause"}])
+    b = _utt("u002", "partner_1", 3.2, 4, "好啊。")
+    for u in (a, b):
+        u.directions = compose.rules_directions(u, {})
+    md = compose.render("demo", [a, b], {}, [], {"composer": "rules"})
+    assert "⟦火锅⟧[^1]" in md and "」（迟疑，停顿 1.0 s）「" in md
+    c = verify(md, [a, b])
+    assert c["ok"], c["errors"]
+    assert c["uncertain_marks"] == 1 and c["checked_words"] == 11
+
+
+def test_verify_catches_changed_word_and_missing_line():
+    a = _utt("u001", "wearer", 0, 2, "今天天气不错。")
+    b = _utt("u002", "partner_1", 2, 3, "是的。")
+    for u in (a, b):
+        u.directions = {"manner": "", "after": ""}
+    md = compose.render("demo", [a, b], {}, [], {"composer": "rules"})
+    bad = md.replace("不错", "很好")
+    errs = verify(bad, [a, b])["errors"]
+    assert any(e["error"] == "原话与识别结果不一致" for e in errs)
+    dropped = "\n".join(l for l in md.splitlines() if "u002" not in l)
+    assert any(e["error"] == "该句未出现在稿中" for e in verify(dropped, [a, b])["errors"])
+
+
+def test_verify_catches_words_leaking_into_directions():
+    a = _utt("u001", "wearer", 0, 2, "我真的不想再说这件事了。")
+    a.directions = {"manner": "不想再说这件事", "after": ""}
+    md = compose.render("demo", [a], {}, [], {"composer": "x"})
+    assert any("舞台说明" in e["error"] for e in verify(md, [a])["errors"])
+
+
+def test_llm_fields_are_filtered():
+    a = _utt("u001", "wearer", 0, 2, "我真的不想再说这件事了。")
+    assert compose.validate("略显不耐烦", [a]) == "略显不耐烦"
+    assert compose.validate("不想再说", [a]) is None             # 含原话片段
+    assert compose.validate("「好」", [a]) is None                # 带引号
+    assert compose.validate("非" * 30, [a]) is None               # 太长
+
+
+class _FakeLLM:
+    name = "fake"
+
+    def __call__(self, prompt, audio=None):
+        return '{"u001": {"manner": "略显不耐烦", "after": "叹气"}, "u002": {"manner": "复述：这件事", "after": ""}}'
+
+
+def test_compose_with_llm_falls_back_per_utterance():
+    a = _utt("u001", "wearer", 0, 2, "我真的不想再说这件事了。")
+    b = _utt("u002", "partner_1", 2, 3, "那好吧。")
+    info = compose.compose([a, b], {}, [], _FakeLLM())
+    assert a.directions["manner"] == "略显不耐烦" and a.directions["after"] == "叹气"
+    assert b.directions["source"] == "rules" and info["rejected"][0]["id"] == "u002"
+    md = compose.render("demo", [a, b], {}, [], info)
+    assert verify(md, [a, b])["ok"]
+
+
+def test_openai_composer_refuses_remote_host():
+    with pytest.raises(ValueError):
+        compose.OpenAIChat(base_url="https://api.example.com/v1")

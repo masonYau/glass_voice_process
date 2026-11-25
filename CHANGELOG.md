@@ -1,5 +1,10 @@
 # 更新记录
 
+## 0.2.0（未发布）
+
+- 新增 `glass_voice_process.transcribe` 与命令 `glass-voice transcribe | verify`：六步对话转写（对齐分段 → Paraformer-zh 转写 + SenseVoice 交叉校验 → 情绪/韵律/事件 → 场景与角色 → 舞台说明组稿 → 原话逐字校验）。原话只来自 ASR，舞台说明作者可选规则 / 本机大模型 / Qwen2.5-Omni。
+- `download-models` 增加 `paraformer_zh`、`sensevoice`、`punct`、`ced`。
+
 ## 0.1.0（2026-11-25）
 
 首个工程化版本：把实验脚本整理成可调用的 Python 包 `glass_voice_process`。

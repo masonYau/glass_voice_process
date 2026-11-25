@@ -135,6 +135,40 @@ python -m glass_voice_process --help
 | `v5_check_interruptions` | false | 复查短 A-B-A 插话（更慢） |
 | `v5_trim` | {} | 每轨额外增益，命令行 `--trim 轨号=dB` |
 
+## 对话转写（原话 + 舞台说明）
+
+`glass_voice_process.transcribe`：输入混合录音（和 v4 的分段/分轨），输出逐字保留原话、并标注场景 / 情绪 / 语气的对话稿。
+
+**原则**：原话只来自语音识别；大模型只加舞台说明，不碰原话；每个标签带时间和置信度；最后由程序逐字校验。全部本机离线运行。
+
+| 步骤 | 做什么 | 模型 / 方法 |
+|---|---|---|
+| 1 对齐与分段 | 用 v4 时间线把每人分轨与混音对齐，合并成句，重叠单独标记 | v4 分段（或读取已有输出） |
+| 2 逐句转写 | 每句用本人分轨识别；交叉校验，不一致处标"不确定"（⟦⟧ + 脚注） | Paraformer-zh（主）+ SenseVoice（校验）；标点用 CT-Transformer，未下载时从 SenseVoice-ITN 对齐 |
+| 3 每句标签 | 情绪；韵律（语速、响度、句尾升降、语调起伏、句内停顿、插话 / 接话间隔，均相对本人平时）；事件（笑、咳嗽…） | emotion2vec+（可选，需 funasr/torch）或 SenseVoice 情绪；librosa pyin |
+| 4 场景 | 混音 10 s 窗声音标签 → 场景；电平差 + 轮流说话 → 交谈对象 / 旁人 | CED-mini（AudioSet） |
+| 5 组稿 | 作者只写每句的 manner / after 两个短字段，程序原样填入原话 | `rules`（默认）/ `openai`（本机接口）/ `transformers` / `omni`（Qwen2.5-Omni） |
+| 6 校验 | 从写出的稿子读回原话，与第 2 步逐字比对（带标点、去标点两层），检查漏句、重句、顺序、说明里混入原话 | — |
+
+大模型给出的字段过长、带引号或含原话中连续 3 个字以上的片段时会被丢弃，该句退回规则结果（记录在 `_transcript.json` 的 `compose.rejected`）。`openai` 作者只允许 localhost 地址，避免转写内容离开本机。
+
+```bash
+glass-voice download-models --only paraformer_zh sensevoice ced      # 约 520 MB；可选 punct（约 280 MB）
+glass-voice transcribe input.wav -o outputs_tx                        # 现场跑 v4 分离后转写
+glass-voice transcribe input.wav --tracks-dir outputs -o outputs_tx   # 复用 glass-voice process 的输出
+glass-voice transcribe input.wav --composer openai --llm-model qwen2.5:7b   # 本机 Ollama 等写舞台说明
+glass-voice verify outputs_tx/input_transcript.md outputs_tx/input_transcript.json   # 人工改稿后重新校验
+```
+
+输出 `{名}_transcript.md`（对话稿）、`{名}_transcript.json`（每句的识别、交叉校验、全部标签及时间 / 置信度、场景窗口、角色）、`{名}_verify.json`（校验结果）。稿子示例：
+
+```
+[场景：嘈杂餐厅]（00:00 起，置信度 0.62）
+
+`00:03` **佩戴者**（语速慢）：「我们明天去吃⟦火锅⟧[^1]吧？」 <!-- u001 -->
+`00:05` **对话者1**（插话，声音提高）：「好啊，」（迟疑，停顿 1.2 s）「不过要早点。」（笑） <!-- u002 -->
+```
+
 ## 测试
 
 ```bash
