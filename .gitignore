@@ -41,3 +41,6 @@ venv/
 .ipynb_checkpoints/
 .idea/
 .vscode/
+
+# ---- 本机调试配置（含本地路径，不提交）----
+debug_local.json
