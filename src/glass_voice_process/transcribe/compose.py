@@ -19,6 +19,7 @@ from .asr import units
 from .scene import scene_at
 
 MAX_FIELD = 20
+EMO_MIN_CONF = 0.8   # 规则作者只写出置信度 ≥ 此值的情绪（emotion2vec 在低信噪比的实采上偏向给出非"平静"）
 
 
 def speaker_name(sp: str) -> str:
@@ -35,7 +36,7 @@ def rules_directions(u, roles) -> dict:
     if roles.get(u.speaker, {}).get("role") == "旁人":
         manner.append("旁人")
     emo = lab.get("emotion") or {}
-    if emo.get("label") and emo["label"] != "平静" and (emo.get("conf") is None or emo["conf"] >= 0.5):
+    if emo.get("label") and emo["label"] != "平静" and (emo.get("conf") is None or emo["conf"] >= EMO_MIN_CONF):
         manner.append(emo["label"])
     ds = [d for d in lab.get("descriptors", []) if d["kind"] != "pause"]
     turn = [d for d in ds if d["kind"] == "turn"]
