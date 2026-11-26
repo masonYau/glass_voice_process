@@ -138,7 +138,7 @@ def main():
         e2v = None
         if a.emotion in ("auto", "emotion2vec"):
             try:
-                e2v = labels.Emotion2Vec()
+                e2v = labels.Emotion2Vec(model_dir=a.model_dir)
             except Exception as e:  # noqa: BLE001
                 if a.emotion == "emotion2vec":
                     raise

@@ -89,7 +89,7 @@ class Transcriber:
         self.e2v = None
         if emotion in ("auto", "emotion2vec"):
             try:
-                self.e2v = _labels.Emotion2Vec()
+                self.e2v = _labels.Emotion2Vec(model_dir=model_dir)
             except Exception as e:  # noqa: BLE001
                 if emotion == "emotion2vec":
                     raise

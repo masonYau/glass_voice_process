@@ -26,9 +26,18 @@ def _conf(margin, scale):
 class Emotion2Vec:
     """可选：emotion2vec+（FunASR）。需要 pip install funasr torch，首次使用从 ModelScope 下载模型。"""
 
-    def __init__(self, model="iic/emotion2vec_plus_base"):
+    def __init__(self, model="iic/emotion2vec_plus_base", model_dir=None, allow_download=False):
+        """优先用模型目录下的 emotion2vec_plus_base/（含 model.pt）；allow_download=True 时才从 ModelScope 下载。"""
+        from ..models import model_dir as _md
+        local = _md(model_dir) / model.split("/")[-1]
+        if (local / "model.pt").exists():
+            src = str(local)
+        elif allow_download:
+            src = model
+        else:
+            raise FileNotFoundError(f"缺少 emotion2vec 模型目录 {local}（ModelScope：{model}）")
         from funasr import AutoModel
-        self.m = AutoModel(model=model, disable_update=True, log_level="ERROR")
+        self.m = AutoModel(model=src, disable_update=True, log_level="ERROR")
         self.name = model
 
     def __call__(self, y):
