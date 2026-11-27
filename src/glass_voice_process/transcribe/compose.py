@@ -54,7 +54,7 @@ PROMPT = """你是对话转写稿的舞台说明撰写者。下面是一段录�
 
 任务：为每一句写两个简短的中文舞台说明字段：
 - manner：说话方式/语气，如"平静，语速偏慢""略显不耐烦，插话""犹豫"，不超过 12 个字
-- after：句后的动作或声音，如"轻笑""叹气"，没有就留空
+- after：句后的动作或声音，如"轻笑""叹气"，没有就留空（不是复述这句话）
 
 严格要求：
 1. 只能依据给出的标签和上下文推断；置信度低的标签不要写成确定的事实。
@@ -209,10 +209,16 @@ def compose(utts, roles, scenes, llm=None, chunk=25, audio_for=None, log=print) 
                 info["rejected"].append({"id": u.id, "reason": "缺少该句"})
                 continue
             man, aft = validate(d.get("manner"), utts), validate(d.get("after"), utts)
-            if man is None or aft is None:
-                info["rejected"].append({"id": u.id, "reason": "字段过长/带引号/含原话片段", "raw": d})
+            bad = [k for k, v in (("manner", man), ("after", aft)) if v is None]
+            if bad:   # 不合格的字段逐个退回规则结果，合格的保留
+                info["rejected"].append({"id": u.id, "fields": bad, "reason": "字段过长/带引号/含原话片段", "raw": d})
+            if len(bad) == 2:
                 continue
-            u.directions = {"manner": man, "after": aft, "source": llm.name, "rules": u.directions}
+            rules = u.directions
+            u.directions = {"manner": rules["manner"] if man is None else man,
+                            "after": rules["after"] if aft is None else aft,
+                            "source": llm.name if not bad else f"{llm.name}（{'/'.join(bad)} 退回规则）",
+                            "rules": rules}
     return info
 
 

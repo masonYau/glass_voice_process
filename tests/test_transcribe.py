@@ -87,7 +87,8 @@ def test_compose_with_llm_falls_back_per_utterance():
     b = _utt("u002", "partner_1", 2, 3, "那好吧。")
     info = compose.compose([a, b], {}, [], _FakeLLM())
     assert a.directions["manner"] == "略显不耐烦" and a.directions["after"] == "叹气"
-    assert b.directions["source"] == "rules" and info["rejected"][0]["id"] == "u002"
+    assert b.directions["manner"] == compose.rules_directions(b, {})["manner"]      # 不合格字段退回规则
+    assert info["rejected"][0]["id"] == "u002" and info["rejected"][0]["fields"] == ["manner"]
     md = compose.render("demo", [a, b], {}, [], info)
     assert verify(md, [a, b])["ok"]
 
