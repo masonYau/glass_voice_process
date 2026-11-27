@@ -127,7 +127,7 @@ class OpenAIChat:
 
     def __call__(self, prompt, audio=None):
         import urllib.request
-        body = json.dumps({"model": self.model, "temperature": 0.2,
+        body = json.dumps({"model": self.model, "temperature": 0.2, "response_format": {"type": "json_object"},
                            "messages": [{"role": "user", "content": prompt}]}).encode()
         req = urllib.request.Request(self.base_url + "/chat/completions", body, {"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
@@ -184,41 +184,59 @@ def make_composer(kind="rules", **kw):
     raise ValueError(f"未知 composer：{kind}")
 
 
-def compose(utts, roles, scenes, llm=None, chunk=25, audio_for=None, log=print) -> dict:
-    """为每句写 u.directions。返回 {"composer": 名称, "rejected": [...]}。"""
+def compose(utts, roles, scenes, llm=None, chunk=12, audio_for=None, log=print, retries=2) -> dict:
+    """为每句写 u.directions。返回 {"composer": 名称, "rejected": [...]}。
+
+    一批里模型没返回 JSON、或漏掉了某些句子时，把这些句子拆成更小的批再问，最多 retries 轮；仍失败的用规则结果。"""
     for u in utts:
         u.directions = rules_directions(u, roles)
-    info = {"composer": "rules", "rejected": []}
+    info = {"composer": "rules", "rejected": [], "calls": 0}
     if llm is None:
         return info
     info["composer"] = llm.name
     live = [u for u in utts if not u.asr.get("empty")]
-    for i in range(0, len(live), chunk):
-        part = live[i:i + chunk]
-        tl = _timeline_json(part, roles, scenes)
-        audio = audio_for(part) if audio_for else None
-        try:
-            got = _parse_json(llm(PROMPT + json.dumps(tl, ensure_ascii=False, indent=1), audio))
-        except Exception as e:  # noqa: BLE001
-            log(f"[compose] 第 {i // chunk + 1} 批大模型输出无法使用（{e}），该批用规则结果")
-            info["rejected"] += [{"id": u.id, "reason": f"批次失败：{e}"} for u in part]
-            continue
-        for u in part:
-            d = got.get(u.id)
-            if not isinstance(d, dict):
-                info["rejected"].append({"id": u.id, "reason": "缺少该句"})
-                continue
-            man, aft = validate(d.get("manner"), utts), validate(d.get("after"), utts)
-            bad = [k for k, v in (("manner", man), ("after", aft)) if v is None]
-            if bad:   # 不合格的字段逐个退回规则结果，合格的保留
-                info["rejected"].append({"id": u.id, "fields": bad, "reason": "字段过长/带引号/含原话片段", "raw": d})
-            if len(bad) == 2:
-                continue
-            rules = u.directions
-            u.directions = {"manner": rules["manner"] if man is None else man,
-                            "after": rules["after"] if aft is None else aft,
-                            "source": llm.name if not bad else f"{llm.name}（{'/'.join(bad)} 退回规则）",
-                            "rules": rules}
+    todo = [live[i:i + chunk] for i in range(0, len(live), chunk)]
+    final_fail = {}
+    for rnd in range(retries + 1):
+        again = []
+        for part in todo:
+            tl = _timeline_json(part, roles, scenes)
+            audio = audio_for(part) if audio_for else None
+            info["calls"] += 1
+            try:
+                got = _parse_json(llm(PROMPT + json.dumps(tl, ensure_ascii=False, indent=1), audio))
+            except Exception as e:  # noqa: BLE001
+                got, err = {}, f"批次失败：{e}"
+            else:
+                err = "缺少该句"
+            missing = []
+            for u in part:
+                d = got.get(u.id)
+                if not isinstance(d, dict):
+                    missing.append(u)
+                    final_fail[u.id] = err
+                    continue
+                final_fail.pop(u.id, None)
+                man, aft = validate(d.get("manner"), utts), validate(d.get("after"), utts)
+                bad = [k for k, v in (("manner", man), ("after", aft)) if v is None]
+                if bad:   # 不合格的字段逐个退回规则结果，合格的保留
+                    info["rejected"].append({"id": u.id, "fields": bad, "reason": "字段过长/带引号/含原话片段", "raw": d})
+                if len(bad) == 2:
+                    continue
+                rules = u.directions
+                u.directions = {"manner": rules["manner"] if man is None else man,
+                                "after": rules["after"] if aft is None else aft,
+                                "source": llm.name if not bad else f"{llm.name}（{'/'.join(bad)} 退回规则）",
+                                "rules": rules}
+            if missing:
+                half = max(1, (len(missing) + 1) // 2)
+                again += [missing[j:j + half] for j in range(0, len(missing), half)]
+        if not again:
+            break
+        if rnd < retries:
+            log(f"[compose] {sum(map(len, again))} 句没有拿到可用结果，拆小批重试（第 {rnd + 1} 轮）")
+        todo = again
+    info["rejected"] += [{"id": k, "reason": v} for k, v in final_fail.items()]
     return info
 
 

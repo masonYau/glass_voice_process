@@ -96,3 +96,29 @@ def test_compose_with_llm_falls_back_per_utterance():
 def test_openai_composer_refuses_remote_host():
     with pytest.raises(ValueError):
         compose.OpenAIChat(base_url="https://api.example.com/v1")
+
+
+class _FlakyLLM:
+    """第一次只回答第一句、第二次返回非 JSON，之后正常。"""
+    name = "flaky"
+
+    def __init__(self):
+        self.n = 0
+
+    def __call__(self, prompt, audio=None):
+        import json as _j
+        import re as _re
+        self.n += 1
+        ids = _re.findall(r'"id": "(u\d+)"', prompt)
+        if self.n == 1:
+            return _j.dumps({ids[0]: {"manner": "平静", "after": ""}})
+        if self.n == 2:
+            return "抱歉"
+        return _j.dumps({i: {"manner": "犹豫", "after": ""} for i in ids})
+
+
+def test_compose_retries_missing_and_failed_batches():
+    us = [_utt(f"u{i:03d}", "wearer", i, i + 1, t) for i, t in enumerate(["你好。", "今天下雨。", "我们走吧。", "好的。"], 1)]
+    info = compose.compose(us, {}, [], _FlakyLLM(), chunk=4)
+    assert [u.directions["source"] for u in us] == ["flaky"] * 4
+    assert info["rejected"] == [] and info["calls"] >= 3
