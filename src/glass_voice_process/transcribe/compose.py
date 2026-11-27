@@ -172,6 +172,51 @@ class OmniChat:
         return self.proc.batch_decode(out[:, inp["input_ids"].shape[1]:], skip_special_tokens=True)[0]
 
 
+class CloudOmniChat:
+    """云端 Qwen-Omni（阿里云百炼，OpenAI 兼容接口），把关键句的音频连同时间线一起发给模型。
+
+    会把音频和转写内容发到云端，所以必须显式 allow_remote=True；API Key 从环境变量读取（默认 DASHSCOPE_API_KEY），
+    不写进代码或配置文件。实采录音按项目规定不得上传，命令行会拒绝路径中含"用户侧实采"的输入。"""
+
+    def __init__(self, model="qwen3.8-omni-flash", base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+                 api_key_env="DASHSCOPE_API_KEY", allow_remote=False, timeout=600, reasoning_effort="none"):
+        import os
+        if not allow_remote:
+            raise ValueError("composer=cloud-omni 会把音频和文字发到云端，需要显式 allow_remote=True（命令行 --allow-cloud）")
+        self.key = os.environ.get(api_key_env)
+        if not self.key:
+            raise ValueError(f"缺少环境变量 {api_key_env}（百炼 API Key）")
+        self.base_url, self.model, self.timeout, self.effort = base_url.rstrip("/"), model, timeout, reasoning_effort
+        self.name = f"cloud-omni:{model}@{urlparse(base_url).hostname}"
+
+    @staticmethod
+    def _wav_b64(y):
+        import base64
+        import io as _io
+
+        import numpy as np
+        import soundfile as sf
+        buf = _io.BytesIO()
+        sf.write(buf, np.clip(y, -1, 1).astype(np.float32), 16000, format="WAV", subtype="PCM_16")
+        return "data:audio/wav;base64," + base64.b64encode(buf.getvalue()).decode()
+
+    def __call__(self, prompt, audio=None):
+        import urllib.request
+        content = []
+        for uid, y in audio or []:
+            content += [{"type": "text", "text": f"[{uid} 的音频]"},
+                        {"type": "input_audio", "input_audio": {"data": self._wav_b64(y), "format": "wav"}}]
+        content.append({"type": "text", "text": prompt})
+        body = {"model": self.model, "messages": [{"role": "user", "content": content}], "modalities": ["text"],
+                "stream": False, "temperature": 0.2, "response_format": {"type": "json_object"}}
+        if self.effort is not None:
+            body["reasoning_effort"] = self.effort
+        req = urllib.request.Request(self.base_url + "/chat/completions", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json", "Authorization": f"Bearer {self.key}"})
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            return json.loads(r.read())["choices"][0]["message"]["content"]
+
+
 def make_composer(kind="rules", **kw):
     if kind == "rules":
         return None
@@ -181,6 +226,8 @@ def make_composer(kind="rules", **kw):
         return TransformersChat(**kw)
     if kind == "omni":
         return OmniChat(**kw)
+    if kind == "cloud-omni":
+        return CloudOmniChat(**kw)
     raise ValueError(f"未知 composer：{kind}")
 
 

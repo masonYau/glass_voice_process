@@ -122,3 +122,18 @@ def test_compose_retries_missing_and_failed_batches():
     info = compose.compose(us, {}, [], _FlakyLLM(), chunk=4)
     assert [u.directions["source"] for u in us] == ["flaky"] * 4
     assert info["rejected"] == [] and info["calls"] >= 3
+
+
+def test_cloud_omni_requires_explicit_opt_in(monkeypatch):
+    with pytest.raises(ValueError):
+        compose.CloudOmniChat()                           # 没有 allow_remote
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    with pytest.raises(ValueError):
+        compose.CloudOmniChat(allow_remote=True)          # 没有 API Key
+
+
+def test_cli_refuses_real_recordings_for_cloud(tmp_path):
+    from glass_voice_process.cli import main
+    p = tmp_path / "用户侧实采" / "a.wav"
+    assert main(["transcribe", str(p), "--composer", "cloud-omni"]) == 2                    # 未加 --allow-cloud
+    assert main(["transcribe", str(p), "--composer", "cloud-omni", "--allow-cloud"]) == 2   # 实采路径

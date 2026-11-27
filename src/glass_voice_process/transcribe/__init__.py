@@ -246,7 +246,10 @@ class Transcriber:
         # 5 组稿
         self.log(f"[transcribe] 5/6 组稿（{self.composer}）")
         audio_for = None
-        if self.composer == "omni":
+        if self.composer == "cloud-omni":       # 云端：每句都附音频
+            def audio_for(part):
+                return [(u.id, clips[u.id]) for u in part]
+        elif self.composer == "omni":
             def audio_for(part):
                 key = [u for u in part if u.labels.get("descriptors") or u.asr.get("uncertain")][:6]
                 return [(u.id, clips[u.id]) for u in key]

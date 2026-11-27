@@ -84,7 +84,18 @@ def _cmd_download(a):
 def _cmd_transcribe(a):
     from .transcribe import Transcriber
     kw = {}
-    if a.composer == "openai":
+    if a.composer == "cloud-omni":
+        bad = [p for p in a.inputs if "用户侧实采" in str(p)]
+        if not a.allow_cloud:
+            print("--composer cloud-omni 会把音频和文字发到阿里云，请加 --allow-cloud 确认", file=sys.stderr)
+            return 2
+        if bad:
+            print(f"拒绝：实采录音按项目规定不得上传云端：{bad}", file=sys.stderr)
+            return 2
+        kw = {"model": a.llm_model or "qwen3.8-omni-flash", "allow_remote": True}
+        if a.llm_url != "http://127.0.0.1:11434/v1":
+            kw["base_url"] = a.llm_url
+    elif a.composer == "openai":
         kw = {"base_url": a.llm_url, "model": a.llm_model}
     elif a.composer in ("transformers", "omni"):
         if not a.llm_model:
@@ -168,13 +179,15 @@ def main(argv=None):
     t.add_argument("--tracks-dir", help="已有的 glass-voice process 输出目录（含 *_segments.csv 和分轨）；不给则现场跑分离")
     t.add_argument("-m", "--method", choices=METHODS, default="v4", help="现场分离用的方法（默认 v4）")
     t.add_argument("--num-partners", type=int, help="已知对话者人数")
-    t.add_argument("--composer", choices=["rules", "openai", "transformers", "omni"], default="rules",
+    t.add_argument("--composer", choices=["rules", "openai", "transformers", "omni", "cloud-omni"], default="rules",
                    help="舞台说明作者：rules（默认）/ 本机 OpenAI 兼容接口 / 本地 transformers 文本模型 / Qwen2.5-Omni")
     t.add_argument("--llm-url", default="http://127.0.0.1:11434/v1", help="openai：本机接口地址（只允许 localhost）")
     t.add_argument("--llm-model", help="openai：模型名；transformers/omni：本地模型目录")
     t.add_argument("--emotion", choices=["auto", "sensevoice", "emotion2vec"], default="auto")
     t.add_argument("--punct", choices=["auto", "model", "sensevoice"], default="auto",
                    help="标点来源：auto（有标点模型用模型，否则从 SenseVoice 对齐）")
+    t.add_argument("--allow-cloud", action="store_true",
+                   help="允许 cloud-omni 把音频和文字发到阿里云百炼（API Key 取环境变量 DASHSCOPE_API_KEY）")
     t.add_argument("--asr-input", default="best",
                    help="送进识别的音频：track / mix / light / gtcrn / dpdfnet，逗号组合，或预设 best（默认，"
                         "track,mix,light）、enhance（再加两种语音增强）；多种时每句取两模型最一致的")
