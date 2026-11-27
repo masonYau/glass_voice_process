@@ -93,7 +93,7 @@ def _cmd_transcribe(a):
         kw = {"model_path": a.llm_model}
     sep = {"num_partners": a.num_partners} if a.num_partners else {}
     t = Transcriber(a.model_dir, method=a.method, composer=a.composer, composer_kw=kw, emotion=a.emotion,
-                    punct=a.punct, num_threads=a.threads, scene=not a.no_scene, log=quiet if a.quiet else print,
+                    punct=a.punct, num_threads=a.threads, scene=not a.no_scene, asr_input=a.asr_input, log=quiet if a.quiet else print,
                     **sep)
     files = list(iter_inputs(a.inputs))
     if not files:
@@ -175,6 +175,8 @@ def main(argv=None):
     t.add_argument("--emotion", choices=["auto", "sensevoice", "emotion2vec"], default="auto")
     t.add_argument("--punct", choices=["auto", "model", "sensevoice"], default="auto",
                    help="标点来源：auto（有标点模型用模型，否则从 SenseVoice 对齐）")
+    t.add_argument("--asr-input", choices=["track", "mix", "light", "best"], default="best",
+                   help="送进识别的音频：v4 分轨 / 原始混音 / 混音轻度降噪 / 三种都试、每句取两模型最一致的（默认）")
     t.add_argument("--no-scene", action="store_true", help="不做场景识别")
     t.add_argument("--threads", type=int, default=4)
     t.add_argument("--model-dir")

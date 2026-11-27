@@ -76,9 +76,49 @@ def load_v4_outputs(tracks_dir, stem):
     return segs, tracks
 
 
+ASR_INPUTS = ("track", "mix", "light")
+
+
+def _asr_sources(x, tracks, mode):
+    """{名称: 说话人 → 整段音频}。mix/light 对所有说话人都用同一段混音（按各句时间截取）。"""
+    out = {}
+    if mode in ("track", "best"):
+        out["track"] = lambda sp: tracks[sp]
+    if mode in ("mix", "best"):
+        out["mix"] = lambda sp: x
+    if mode in ("light", "best"):
+        from scipy.signal import butter, sosfiltfilt
+
+        from ..denoise import denoise
+        hp = sosfiltfilt(butter(4, 80, "highpass", fs=16000, output="sos"), x).astype(np.float32)
+        light = denoise(hp, strength=0.5).astype(np.float32)
+        out["light"] = lambda sp: light
+    return out
+
+
+def _pick_input(results: dict) -> str:
+    """取两个模型一致率最高的输入；空结果只在全部为空时才选；字数明显少于其他候选（< 70%）的不选，
+    避免"两边都没听出来所以一致"。一致率相同时按 track > light > mix 的顺序。"""
+    if len(results) == 1:
+        return next(iter(results))
+    n = {k: len(r.get("units", [])) for k, r in results.items()}
+    top = max(n.values())
+    if top == 0:
+        return "track" if "track" in results else next(iter(results))
+    ok = [k for k in results if n[k] > 0 and n[k] >= 0.7 * top]
+    order = {"track": 0, "light": 1, "mix": 2}
+    return max(ok, key=lambda k: (results[k].get("agreement", 0), -order.get(k, 9)))
+
+
 class Transcriber:
     def __init__(self, model_dir=None, method="v4", composer="rules", composer_kw=None, emotion="auto",
-                 punct="auto", num_threads=4, scene=True, pitch=True, max_len=20.0, log=print, **sep_params):
+                 punct="auto", num_threads=4, scene=True, pitch=True, max_len=20.0, asr_input="best", log=print,
+                 **sep_params):
+        """asr_input：送进识别的音频——track（v4 分轨）/ mix（原始混音）/ light（原始混音轻度降噪）/
+        best（默认：三种都识别，每句取两个模型最一致的一种；原话仍只来自识别结果）。"""
+        if asr_input not in ASR_INPUTS + ("best",):
+            raise ValueError(f"asr_input 必须是 {ASR_INPUTS + ('best',)} 之一")
+        self.asr_input = asr_input
         from .asr import ASR
         self.log, self.method, self.model_dir, self.sep_params = log, method, model_dir, sep_params
         self.asr = ASR(model_dir, num_threads=num_threads, punct=punct, log=log)
@@ -120,11 +160,17 @@ class Transcriber:
         # 2 转写  3 标签
         self.log("[transcribe] 2/6 逐句转写（Paraformer + SenseVoice）")
         clips = {}
+        sources = _asr_sources(x, tracks, self.asr_input)
         for u in utts:
-            tr = tracks[u.speaker]
-            y = _timeline.clip(tr, u)
-            clips[u.id] = y
-            u.asr = self.asr(y, max(0.0, u.start - 0.12))
+            cands = {k: _timeline.clip(src_of(u.speaker), u) for k, src_of in sources.items()}
+            results = {k: self.asr(y, max(0.0, u.start - 0.12)) for k, y in cands.items()}
+            pick = _pick_input(results)
+            clips[u.id] = cands[pick]
+            u.asr = results[pick]
+            u.asr["input"] = pick
+            if len(results) > 1:
+                u.asr["input_candidates"] = {k: {"agreement": r.get("agreement"), "units": len(r.get("units", [])),
+                                                 "uncertain": len(r.get("uncertain", []))} for k, r in results.items()}
         self.log("[transcribe] 3/6 情绪 / 韵律 / 事件")
         for u in utts:
             if u.asr.get("empty"):
@@ -154,7 +200,7 @@ class Transcriber:
         self.log(f"[transcribe] 6/6 原话校验：{'通过' if check['ok'] else '失败'}，{check['utterances']} 句，"
                  f"{check['checked_words']} 字/词，不确定 {check['uncertain_marks']} 处")
         n = [u for u in utts if not u.asr.get("empty")]
-        meta = {"separation": f"{self.method}（{src_info}）", "punct": punct, "composer": info["composer"],
+        meta = {"separation": f"{self.method}（{src_info}）", "punct": punct, "asr_input": self.asr_input, "composer": info["composer"],
                 "emotion": self.e2v.name if self.e2v else "sensevoice", "seconds": round(time.time() - t_start, 1),
                 "mean_agreement": round(float(np.mean([u.asr["agreement"] for u in n])), 3) if n else None}
         return Transcript(name, utts, roles, scenes, info, md, check, meta)
