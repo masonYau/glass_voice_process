@@ -1,0 +1,137 @@
+"""实验：让本机大模型根据整段对话上下文，修正每句的识别错误，输出"修改版"。
+
+注意：修改版里的字可能来自大模型，不再是"原话只来自 ASR"。逐字稿（*_transcript.md）保持不变，
+修改版单独写到 *_repaired.md / *_repaired.json，并标出改动了哪些句子。
+
+用法
+  python tools/llm_repair.py outputs/input-07_transcript.json            # 写出 input-07_repaired.md / .json
+  python tools/llm_repair.py a_transcript.json b_transcript.json --model qwen2.5:3b
+只连接本机 Ollama（默认 http://127.0.0.1:11434），不会把内容发到别处。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+import urllib.request
+from difflib import SequenceMatcher
+from pathlib import Path
+from urllib.parse import urlparse
+
+PROMPT = """你是中文口语对话转写稿的校对员。下面是一段多人对话的语音识别结果（JSON），按时间顺序排列。
+每句有：id、说话人、text（主识别 Paraformer 的结果）、alt（第二个识别模型 SenseVoice 的结果）。
+录音环境嘈杂，对话者声音很小，识别错误较多。
+
+任务：通读整段对话，依据上下文语义，修正每句中的识别错误，给出每句修改后的文字。
+
+只允许修这三类错误：
+1. 同音或近音字词错误；
+2. text 和 alt 不一致处，选出符合上下文的一个；
+3. 因噪声多出或漏掉的个别字。
+
+严格禁止：
+- 润色、改写、调整语序、换成同义词；
+- 删除口语词和语气词（嗯、呃、啊、那个、就是、然后）、重复和口误；
+- 补全没说完的句子，纠正说话人自己的语法、方言或用词；
+- 根据常识猜测说话人本来想说什么。
+没把握的地方保持 text 原样；大多数句子不需要修改。保留原有标点。
+
+只输出一个 JSON 对象，键是 id，值是该句修改后的文字，覆盖所有给出的 id（不需要修改的也原样给出）：
+{"u001": "……", "u002": "……"}
+
+{context}对话：
+"""
+
+
+def chat(url, model, prompt, num_ctx=8192, timeout=1800):
+    host = urlparse(url).hostname
+    if host not in ("localhost", "127.0.0.1", "::1"):
+        raise ValueError(f"只允许本机地址（当前 {host}）")
+    body = json.dumps({"model": model, "stream": False, "format": "json",
+                       "options": {"temperature": 0.1, "num_ctx": num_ctx},
+                       "messages": [{"role": "user", "content": prompt}]}).encode()
+    req = urllib.request.Request(url.rstrip("/") + "/api/chat", body, {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())["message"]["content"]
+
+
+def _items(utts):
+    out = []
+    for u in utts:
+        a = u["asr"]
+        sp = "佩戴者" if u["speaker"] == "wearer" else u["speaker"].replace("partner_", "对话者")
+        out.append({"id": u["id"], "speaker": sp, "text": a["text"], "alt": a.get("sensevoice_itn") or a.get("sensevoice", "")})
+    return out
+
+
+def repair(utts, url, model, chunk=30, ctx_n=6, log=print):
+    """分批（每批 chunk 句，前面附 ctx_n 句只读上下文）。返回 {id: 修改后文字}。"""
+    live = [u for u in utts if not u["asr"].get("empty")]
+    out = {}
+    for i in range(0, len(live), chunk):
+        part, prev = live[i:i + chunk], live[max(0, i - ctx_n):i]
+        ctx = ""
+        if prev:
+            ctx = "前文（只作上下文，不要输出这些句子）：\n" + json.dumps(_items(prev), ensure_ascii=False) + "\n\n"
+        prompt = PROMPT.replace("{context}", ctx) + json.dumps(_items(part), ensure_ascii=False, indent=1)
+        t = time.time()
+        try:
+            got = json.loads(re.search(r"\{.*\}", chat(url, model, prompt), re.S).group(0))
+        except Exception as e:  # noqa: BLE001
+            log(f"  第 {i // chunk + 1} 批失败（{e}），保持原样")
+            got = {}
+        log(f"  第 {i // chunk + 1} 批 {len(part)} 句，{time.time() - t:.0f} s")
+        for u in part:
+            v = got.get(u["id"])
+            out[u["id"]] = v.strip() if isinstance(v, str) and v.strip() else u["asr"]["text"]
+    return out
+
+
+def _sim(a, b):
+    return SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("inputs", nargs="+", help="*_transcript.json")
+    ap.add_argument("--url", default="http://127.0.0.1:11434")
+    ap.add_argument("--model", default="qwen2.5:3b")
+    ap.add_argument("--chunk", type=int, default=30)
+    a = ap.parse_args()
+    sys.stdout.reconfigure(encoding="utf-8")
+    for f in a.inputs:
+        p = Path(f)
+        d = json.loads(p.read_text(encoding="utf-8"))
+        name = d["name"]
+        print(f"== {name}")
+        t = time.time()
+        fixed = repair(d["utterances"], a.url, a.model, a.chunk)
+        changed = [u for u in d["utterances"] if u["id"] in fixed and fixed[u["id"]] != u["asr"]["text"]]
+        lines = [f"# 修改版：{name}", "",
+                 f"> 由本机大模型 {a.model} 根据上下文修正识别错误，**字词可能来自大模型，不是原话**。"
+                 f"原话请看逐字稿。标 ✎ 的句子被修改过（下一行是识别原文）。", ""]
+        for u in d["utterances"]:
+            sp = "佩戴者" if u["speaker"] == "wearer" else u["speaker"].replace("partner_", "对话者")
+            m, s = divmod(int(u["start"]), 60)
+            if u["asr"].get("empty"):
+                continue
+            new = fixed.get(u["id"], u["asr"]["text"])
+            mark = " ✎" if new != u["asr"]["text"] else ""
+            lines.append(f"`{m:02d}:{s:02d}` **{sp}**：「{new}」{mark} <!-- {u['id']} -->")
+            if mark:
+                lines.append(f"> 识别原文：「{u['asr']['text']}」")
+        out_md = p.with_name(f"{name}_repaired.md")
+        out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        p.with_name(f"{name}_repaired.json").write_text(json.dumps(
+            {"name": name, "model": a.model, "repaired": fixed,
+             "changed": [u["id"] for u in changed]}, ensure_ascii=False, indent=1), encoding="utf-8")
+        sims = [_sim(u["asr"]["text"], fixed[u["id"]]) for u in changed]
+        print(f"  改动 {len(changed)} / {len(fixed)} 句，被改句子与原文相似度中位数 "
+              f"{sorted(sims)[len(sims) // 2] if sims else 1:.2f}，用时 {time.time() - t:.0f} s")
+        print(f"  已写出 {out_md}")
+
+
+if __name__ == "__main__":
+    main()
