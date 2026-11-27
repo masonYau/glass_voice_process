@@ -50,6 +50,12 @@ ASR_MODELS = {
         "sherpa-onnx-ced-mini-audio-tagging-2024-04-19", ("model.int8.onnx", "class_labels_indices.csv"), "Apache-2.0",
         "CED-mini AudioSet 527 类声音标签（约 47 MB 压缩包）：场景",
         archive=f"{_GH}/audio-tagging-models/sherpa-onnx-ced-mini-audio-tagging-2024-04-19.tar.bz2"),
+    "gtcrn": DirModel(
+        "speech_enhancement", ("gtcrn_simple.onnx",), "MIT", "GTCRN 语音增强（约 0.5 MB，--asr-input gtcrn）",
+        urls={"gtcrn_simple.onnx": f"{_GH}/speech-enhancement-models/gtcrn_simple.onnx"}),
+    "dpdfnet": DirModel(
+        "speech_enhancement", ("dpdfnet2.onnx",), "见 sherpa-onnx 发布页", "DPDFNet-2 语音增强（约 10 MB，--asr-input dpdfnet）",
+        urls={"dpdfnet2.onnx": f"{_GH}/speech-enhancement-models/dpdfnet2.onnx"}),
 }
 
 DEFAULT = ("paraformer_zh", "sensevoice", "ced")

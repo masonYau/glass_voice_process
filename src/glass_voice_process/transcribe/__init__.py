@@ -76,24 +76,78 @@ def load_v4_outputs(tracks_dir, stem):
     return segs, tracks
 
 
-ASR_INPUTS = ("track", "mix", "light")
+ASR_INPUTS = ("track", "mix", "light", "gtcrn", "dpdfnet")
+PRESETS = {"best": ("track", "mix", "light"), "enhance": ("track", "mix", "light", "gtcrn", "dpdfnet")}
 
 
-def _asr_sources(x, tracks, mode):
-    """{名称: 说话人 → 整段音频}。mix/light 对所有说话人都用同一段混音（按各句时间截取）。"""
-    out = {}
-    if mode in ("track", "best"):
-        out["track"] = lambda sp: tracks[sp]
-    if mode in ("mix", "best"):
-        out["mix"] = lambda sp: x
-    if mode in ("light", "best"):
-        from scipy.signal import butter, sosfiltfilt
+def parse_asr_input(spec: str) -> tuple:
+    """"best" / "enhance" / 单个名称 / 逗号分隔的组合，如 "mix,gtcrn"。"""
+    modes = PRESETS.get(spec) or tuple(m.strip() for m in spec.split(",") if m.strip())
+    bad = [m for m in modes if m not in ASR_INPUTS]
+    if not modes or bad:
+        raise ValueError(f"asr_input 无效：{spec}（可选 {', '.join(ASR_INPUTS)}，或预设 {', '.join(PRESETS)}）")
+    return modes
 
-        from ..denoise import denoise
-        hp = sosfiltfilt(butter(4, 80, "highpass", fs=16000, output="sos"), x).astype(np.float32)
-        light = denoise(hp, strength=0.5).astype(np.float32)
-        out["light"] = lambda sp: light
-    return out
+
+class _Enhancer:
+    """sherpa-onnx 语音增强（GTCRN / DPDFNet），模型放在模型目录的 speech_enhancement/ 下。"""
+    FILES = {"gtcrn": "gtcrn_simple.onnx", "dpdfnet": "dpdfnet2.onnx"}
+
+    def __init__(self, kind, model_dir=None, num_threads=4):
+        import sherpa_onnx as so
+
+        from ..models import model_dir as _md
+        f = _md(model_dir) / "speech_enhancement" / self.FILES[kind]
+        if not f.exists():
+            raise FileNotFoundError(f"缺少增强模型 {f}（glass-voice download-models --only {kind}）")
+        if kind == "gtcrn":
+            cfg = so.OfflineSpeechDenoiserGtcrnModelConfig(model=str(f))
+        else:
+            cfg = so.OfflineSpeechDenoiserDpdfNetModelConfig(model=str(f))
+        mc = so.OfflineSpeechDenoiserModelConfig(**{kind: cfg}, num_threads=num_threads)
+        self.d = so.OfflineSpeechDenoiser(so.OfflineSpeechDenoiserConfig(model=mc))
+
+    def __call__(self, y):
+        if len(y) < 1600:
+            return y
+        r = self.d(y.astype(np.float32), 16000)
+        out = np.asarray(r.samples, dtype=np.float32)
+        out = np.pad(out, (0, max(0, len(y) - len(out))))[:len(y)]
+        pk = np.max(np.abs(out))
+        return out / pk * 0.95 if pk > 0.95 else out
+
+
+class _Inputs:
+    """为每句生成各种候选输入音频。增强候选 = 原始混音片段（已归一）再过增强模型；默认只用于对话者。"""
+
+    def __init__(self, x, tracks, modes, model_dir=None, enhance_partner_only=True, enhancers=None):
+        self.x, self.tracks, self.modes, self.epo = x, tracks, modes, enhance_partner_only
+        self.light = None
+        if "light" in modes:
+            from scipy.signal import butter, sosfiltfilt
+
+            from ..denoise import denoise
+            hp = sosfiltfilt(butter(4, 80, "highpass", fs=16000, output="sos"), x).astype(np.float32)
+            self.light = denoise(hp, strength=0.5).astype(np.float32)
+        self.enh = enhancers or {}
+
+    def __call__(self, u) -> dict:
+        out = {}
+        mix_clip = None
+        for m in self.modes:
+            if m == "track":
+                out[m] = _timeline.clip(self.tracks[u.speaker], u)
+            elif m == "mix":
+                out[m] = mix_clip = _timeline.clip(self.x, u)
+            elif m == "light":
+                out[m] = _timeline.clip(self.light, u)
+            elif m in self.enh and not (self.epo and u.speaker == "wearer"):
+                if mix_clip is None:
+                    mix_clip = _timeline.clip(self.x, u)
+                out[m] = self.enh[m](mix_clip)
+        if not out:     # 例如只选了增强、而这句是佩戴者
+            out["mix"] = _timeline.clip(self.x, u)
+        return out
 
 
 def _pick_input(results: dict) -> str:
@@ -106,19 +160,23 @@ def _pick_input(results: dict) -> str:
     if top == 0:
         return "track" if "track" in results else next(iter(results))
     ok = [k for k in results if n[k] > 0 and n[k] >= 0.7 * top]
-    order = {"track": 0, "light": 1, "mix": 2}
+    order = {"track": 0, "light": 1, "mix": 2, "gtcrn": 3, "dpdfnet": 4}
     return max(ok, key=lambda k: (results[k].get("agreement", 0), -order.get(k, 9)))
 
 
 class Transcriber:
     def __init__(self, model_dir=None, method="v4", composer="rules", composer_kw=None, emotion="auto",
-                 punct="auto", num_threads=4, scene=True, pitch=True, max_len=20.0, asr_input="best", log=print,
+                 punct="auto", num_threads=4, scene=True, pitch=True, max_len=20.0, asr_input="best",
+                 enhance_partner_only=True, log=print,
                  **sep_params):
         """asr_input：送进识别的音频——track（v4 分轨）/ mix（原始混音）/ light（原始混音轻度降噪）/
-        best（默认：三种都识别，每句取两个模型最一致的一种；原话仍只来自识别结果）。"""
-        if asr_input not in ASR_INPUTS + ("best",):
-            raise ValueError(f"asr_input 必须是 {ASR_INPUTS + ('best',)} 之一")
+        gtcrn / dpdfnet（原始混音片段过语音增强，默认只用于对话者）/ 逗号组合 /
+        预设 best（默认：track,mix,light）、enhance（再加 gtcrn,dpdfnet）。多种时每句取两个模型最一致的一种；
+        原话仍只来自识别结果。"""
         self.asr_input = asr_input
+        self.modes = parse_asr_input(asr_input)
+        self.enhancers = {k: _Enhancer(k, model_dir, num_threads) for k in self.modes if k in _Enhancer.FILES}
+        self.enhance_partner_only = enhance_partner_only
         from .asr import ASR
         self.log, self.method, self.model_dir, self.sep_params = log, method, model_dir, sep_params
         self.asr = ASR(model_dir, num_threads=num_threads, punct=punct, log=log)
@@ -160,9 +218,9 @@ class Transcriber:
         # 2 转写  3 标签
         self.log("[transcribe] 2/6 逐句转写（Paraformer + SenseVoice）")
         clips = {}
-        sources = _asr_sources(x, tracks, self.asr_input)
+        make_inputs = _Inputs(x, tracks, self.modes, self.model_dir, self.enhance_partner_only, self.enhancers)
         for u in utts:
-            cands = {k: _timeline.clip(src_of(u.speaker), u) for k, src_of in sources.items()}
+            cands = make_inputs(u)
             results = {k: self.asr(y, max(0.0, u.start - 0.12)) for k, y in cands.items()}
             pick = _pick_input(results)
             clips[u.id] = cands[pick]

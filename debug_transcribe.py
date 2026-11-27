@@ -46,8 +46,8 @@ def _args():
     ap.add_argument("--llm-url", default=loc.get("llm_url", "http://127.0.0.1:11434/v1"))
     ap.add_argument("--llm-model", default=loc.get("llm_model"))
     ap.add_argument("--emotion", default=loc.get("emotion", "auto"), choices=["auto", "sensevoice", "emotion2vec"])
-    ap.add_argument("--asr-input", default=loc.get("asr_input", "best"), choices=["track", "mix", "light", "best"],
-                    help="送进识别的音频（默认 best：三种都试，每句取两个模型最一致的）")
+    ap.add_argument("--asr-input", default=loc.get("asr_input", "best"),
+                    help="送进识别的音频：track/mix/light/gtcrn/dpdfnet 或逗号组合，预设 best / enhance")
     ap.add_argument("--no-scene", action="store_true")
     ap.add_argument("--no-pitch", action="store_true", help="不算音高（pyin 较慢）")
     ap.add_argument("--utt", action="append", default=[], help="打印这些句子的全部中间结果，可重复")
@@ -121,12 +121,14 @@ def main():
         from glass_voice_process.transcribe.asr import ASR
         asr = ASR(a.model_dir, num_threads=a.threads)
         print(f"  标点来源：{asr.punct_source}")
-        from glass_voice_process.transcribe import _asr_sources, _pick_input
-        print(f"  识别输入：{a.asr_input}")
-        sources = _asr_sources(x, tracks, a.asr_input)
+        from glass_voice_process.transcribe import _Enhancer, _Inputs, _pick_input, parse_asr_input
+        modes = parse_asr_input(a.asr_input)
+        print(f"  识别输入：{a.asr_input} → {modes}")
+        enh = {k: _Enhancer(k, a.model_dir, a.threads) for k in modes if k in _Enhancer.FILES}
+        make_inputs = _Inputs(x, tracks, modes, a.model_dir, True, enh)
         clips = {}
         for u in utts:
-            cands = {k: timeline.clip(f(u.speaker), u) for k, f in sources.items()}
+            cands = make_inputs(u)
             res = {k: asr(y, max(0.0, u.start - 0.12)) for k, y in cands.items()}
             pick = _pick_input(res)
             clips[u.id], u.asr = cands[pick], res[pick]

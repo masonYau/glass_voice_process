@@ -175,8 +175,9 @@ def main(argv=None):
     t.add_argument("--emotion", choices=["auto", "sensevoice", "emotion2vec"], default="auto")
     t.add_argument("--punct", choices=["auto", "model", "sensevoice"], default="auto",
                    help="标点来源：auto（有标点模型用模型，否则从 SenseVoice 对齐）")
-    t.add_argument("--asr-input", choices=["track", "mix", "light", "best"], default="best",
-                   help="送进识别的音频：v4 分轨 / 原始混音 / 混音轻度降噪 / 三种都试、每句取两模型最一致的（默认）")
+    t.add_argument("--asr-input", default="best",
+                   help="送进识别的音频：track / mix / light / gtcrn / dpdfnet，逗号组合，或预设 best（默认，"
+                        "track,mix,light）、enhance（再加两种语音增强）；多种时每句取两模型最一致的")
     t.add_argument("--no-scene", action="store_true", help="不做场景识别")
     t.add_argument("--threads", type=int, default=4)
     t.add_argument("--model-dir")
