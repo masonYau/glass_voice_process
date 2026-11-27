@@ -46,6 +46,8 @@ def _args():
     ap.add_argument("--llm-url", default=loc.get("llm_url", "http://127.0.0.1:11434/v1"))
     ap.add_argument("--llm-model", default=loc.get("llm_model"))
     ap.add_argument("--emotion", default=loc.get("emotion", "auto"), choices=["auto", "sensevoice", "emotion2vec"])
+    ap.add_argument("--asr-input", default=loc.get("asr_input", "best"), choices=["track", "mix", "light", "best"],
+                    help="送进识别的音频（默认 best：三种都试，每句取两个模型最一致的）")
     ap.add_argument("--no-scene", action="store_true")
     ap.add_argument("--no-pitch", action="store_true", help="不算音高（pyin 较慢）")
     ap.add_argument("--utt", action="append", default=[], help="打印这些句子的全部中间结果，可重复")
@@ -119,12 +121,21 @@ def main():
         from glass_voice_process.transcribe.asr import ASR
         asr = ASR(a.model_dir, num_threads=a.threads)
         print(f"  标点来源：{asr.punct_source}")
+        from glass_voice_process.transcribe import _asr_sources, _pick_input
+        print(f"  识别输入：{a.asr_input}")
+        sources = _asr_sources(x, tracks, a.asr_input)
         clips = {}
         for u in utts:
-            clips[u.id] = timeline.clip(tracks[u.speaker], u)
-            u.asr = asr(clips[u.id], max(0.0, u.start - 0.12))
+            cands = {k: timeline.clip(f(u.speaker), u) for k, f in sources.items()}
+            res = {k: asr(y, max(0.0, u.start - 0.12)) for k, y in cands.items()}
+            pick = _pick_input(res)
+            clips[u.id], u.asr = cands[pick], res[pick]
+            u.asr["input"] = pick
+            if len(res) > 1:
+                u.asr["input_candidates"] = {k: {"agreement": r.get("agreement"), "units": len(r.get("units", [])),
+                                                 "uncertain": len(r.get("uncertain", []))} for k, r in res.items()}
             line = f"  {u.id} {u.speaker:10s} {u.start:7.2f}-{u.end:7.2f} 一致率 {u.asr.get('agreement', 0):.2f} " \
-                   f"不确定 {len(u.asr.get('uncertain', []))} 处"
+                   f"不确定 {len(u.asr.get('uncertain', []))} 处 输入 {u.asr.get('input')}"
             if a.show_text:
                 line += f"  {u.asr['text']}"
             print(line)
