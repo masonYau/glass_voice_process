@@ -20,7 +20,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.parse import urlparse
 
-PROMPT = """你是中文口语对话转写稿的校对员。下面是一段多人对话的语音识别结果（JSON），按时间顺序排列。
+PROMPT_STRICT = """你是中文口语对话转写稿的校对员。下面是一段多人对话的语音识别结果（JSON），按时间顺序排列。
 每句有：id、说话人、text（主识别 Paraformer 的结果）、alt（第二个识别模型 SenseVoice 的结果）。
 录音环境嘈杂，对话者声音很小，识别错误较多。
 
@@ -45,6 +45,31 @@ PROMPT = """你是中文口语对话转写稿的校对员。下面是一段多�
 """
 
 
+PROMPT_LOOSE = """你是中文对话整理员。下面是用智能眼镜录下的一段对话的语音识别结果（JSON），按时间顺序排列。
+"佩戴者"是戴眼镜的人，离麦克风很近，识别比较准；"对话者"离得远、声音很小，识别错误很多，
+有的句子只识别出零散的字词。每句有：id、说话人、text（主识别结果）、alt（第二个识别模型的结果）、
+reliability（两个识别结果的一致程度：高 / 中 / 低，低表示这句很可能识别错了）。
+
+任务：通读整段对话，理解大家在聊什么，然后给出每句整理后的文字，使整段对话通顺、可读。
+
+做法：
+1. 佩戴者的话基本可信，只修明显的同音字错误；
+2. 对话者的话：结合 text、alt，以及佩戴者前后的回应（佩戴者怎么接话、问了什么、复述了什么），
+   推测对话者实际说的内容，把识别错的、残缺的部分补成通顺的句子；
+3. 可以去掉无意义的重复、口吃和多余的语气词，让句子通顺；
+4. 推测要有依据：只能根据这段对话里出现的信息推测，不要引入对话中没有的新话题、人名、数字或事实；
+   实在无法判断的句子，保留能确定的部分，不要编造；
+5. 不要合并或拆分句子，不要把一句话改到另一个说话人名下。
+
+只输出一个 JSON 对象，键是 id，值是该句整理后的文字，覆盖所有给出的 id：
+{"u001": "……", "u002": "……"}
+
+{context}对话：
+"""
+
+PROMPTS = {"strict": PROMPT_STRICT, "loose": PROMPT_LOOSE}
+
+
 def chat(url, model, prompt, num_ctx=8192, timeout=1800):
     host = urlparse(url).hostname
     if host not in ("localhost", "127.0.0.1", "::1"):
@@ -62,11 +87,13 @@ def _items(utts):
     for u in utts:
         a = u["asr"]
         sp = "佩戴者" if u["speaker"] == "wearer" else u["speaker"].replace("partner_", "对话者")
-        out.append({"id": u["id"], "speaker": sp, "text": a["text"], "alt": a.get("sensevoice_itn") or a.get("sensevoice", "")})
+        ag = a.get("agreement", 1.0)
+        out.append({"id": u["id"], "speaker": sp, "text": a["text"], "alt": a.get("sensevoice_itn") or a.get("sensevoice", ""),
+                    "reliability": "高" if ag >= 0.9 else ("中" if ag >= 0.7 else "低")})
     return out
 
 
-def repair(utts, url, model, chunk=30, ctx_n=6, log=print):
+def repair(utts, url, model, chunk=30, ctx_n=6, log=print, style="strict"):
     """分批（每批 chunk 句，前面附 ctx_n 句只读上下文）。返回 {id: 修改后文字}。"""
     live = [u for u in utts if not u["asr"].get("empty")]
     out = {}
@@ -75,7 +102,7 @@ def repair(utts, url, model, chunk=30, ctx_n=6, log=print):
         ctx = ""
         if prev:
             ctx = "前文（只作上下文，不要输出这些句子）：\n" + json.dumps(_items(prev), ensure_ascii=False) + "\n\n"
-        prompt = PROMPT.replace("{context}", ctx) + json.dumps(_items(part), ensure_ascii=False, indent=1)
+        prompt = PROMPTS[style].replace("{context}", ctx) + json.dumps(_items(part), ensure_ascii=False, indent=1)
         t = time.time()
         try:
             got = json.loads(re.search(r"\{.*\}", chat(url, model, prompt), re.S).group(0))
@@ -99,6 +126,8 @@ def main():
     ap.add_argument("--url", default="http://127.0.0.1:11434")
     ap.add_argument("--model", default="qwen2.5:3b")
     ap.add_argument("--chunk", type=int, default=30)
+    ap.add_argument("--style", choices=["strict", "loose"], default="strict",
+                    help="strict：只修识别错误；loose：可依据佩戴者的话推测对话者内容，并让句子通顺")
     a = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
     for f in a.inputs:
@@ -107,9 +136,10 @@ def main():
         name = d["name"]
         print(f"== {name}")
         t = time.time()
-        fixed = repair(d["utterances"], a.url, a.model, a.chunk)
+        fixed = repair(d["utterances"], a.url, a.model, a.chunk, style=a.style)
         changed = [u for u in d["utterances"] if u["id"] in fixed and fixed[u["id"]] != u["asr"]["text"]]
-        lines = [f"# 修改版：{name}", "",
+        tag = "" if a.style == "strict" else f"_{a.style}"
+        lines = [f"# 修改版（{a.style}）：{name}", "",
                  f"> 由本机大模型 {a.model} 根据上下文修正识别错误，**字词可能来自大模型，不是原话**。"
                  f"原话请看逐字稿。标 ✎ 的句子被修改过（下一行是识别原文）。", ""]
         for u in d["utterances"]:
@@ -122,10 +152,10 @@ def main():
             lines.append(f"`{m:02d}:{s:02d}` **{sp}**：「{new}」{mark} <!-- {u['id']} -->")
             if mark:
                 lines.append(f"> 识别原文：「{u['asr']['text']}」")
-        out_md = p.with_name(f"{name}_repaired.md")
+        out_md = p.with_name(f"{name}_repaired{tag}.md")
         out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        p.with_name(f"{name}_repaired.json").write_text(json.dumps(
-            {"name": name, "model": a.model, "repaired": fixed,
+        p.with_name(f"{name}_repaired{tag}.json").write_text(json.dumps(
+            {"name": name, "model": a.model, "style": a.style, "repaired": fixed,
              "changed": [u["id"] for u in changed]}, ensure_ascii=False, indent=1), encoding="utf-8")
         sims = [_sim(u["asr"]["text"], fixed[u["id"]]) for u in changed]
         print(f"  改动 {len(changed)} / {len(fixed)} 句，被改句子与原文相似度中位数 "
