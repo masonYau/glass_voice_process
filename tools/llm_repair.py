@@ -138,7 +138,7 @@ def main():
         t = time.time()
         fixed = repair(d["utterances"], a.url, a.model, a.chunk, style=a.style)
         changed = [u for u in d["utterances"] if u["id"] in fixed and fixed[u["id"]] != u["asr"]["text"]]
-        tag = "" if a.style == "strict" else f"_{a.style}"
+        tag = ("" if a.style == "strict" else f"_{a.style}") + ("" if a.model == "qwen2.5:3b" else "_" + re.sub(r"[^0-9A-Za-z.]+", "-", a.model))
         lines = [f"# 修改版（{a.style}）：{name}", "",
                  f"> 由本机大模型 {a.model} 根据上下文修正识别错误，**字词可能来自大模型，不是原话**。"
                  f"原话请看逐字稿。标 ✎ 的句子被修改过（下一行是识别原文）。", ""]
