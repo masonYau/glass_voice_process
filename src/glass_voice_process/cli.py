@@ -89,9 +89,11 @@ def _cmd_transcribe(a):
         if not a.allow_cloud:
             print("--composer cloud-omni 会把音频和文字发到阿里云，请加 --allow-cloud 确认", file=sys.stderr)
             return 2
-        if bad:
-            print(f"拒绝：实采录音按项目规定不得上传云端：{bad}", file=sys.stderr)
+        if bad and not a.allow_real_upload:
+            print(f"拒绝：实采录音按项目规定不得上传云端：{bad}（确需上传请加 --allow-real-upload）", file=sys.stderr)
             return 2
+        if bad:
+            print(f"注意：按 --allow-real-upload，以下实采录音的音频片段与转写将上传云端：{bad}", file=sys.stderr)
         kw = {"model": a.llm_model or "qwen3.8-omni-flash", "allow_remote": True}
         if a.llm_url != "http://127.0.0.1:11434/v1":
             kw["base_url"] = a.llm_url
@@ -188,6 +190,8 @@ def main(argv=None):
                    help="标点来源：auto（有标点模型用模型，否则从 SenseVoice 对齐）")
     t.add_argument("--allow-cloud", action="store_true",
                    help="允许 cloud-omni 把音频和文字发到阿里云百炼（API Key 取环境变量 DASHSCOPE_API_KEY）")
+    t.add_argument("--allow-real-upload", action="store_true",
+                   help="cloud-omni：连路径含「用户侧实采」的录音也上传（仅在录音所有者明确同意时使用）")
     t.add_argument("--asr-input", default="best",
                    help="送进识别的音频：track / mix / light / gtcrn / dpdfnet，逗号组合，或预设 best（默认，"
                         "track,mix,light）、enhance（再加两种语音增强）；多种时每句取两模型最一致的")
