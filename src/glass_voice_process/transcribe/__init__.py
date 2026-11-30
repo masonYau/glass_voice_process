@@ -167,12 +167,26 @@ def _pick_input(results: dict) -> str:
 class Transcriber:
     def __init__(self, model_dir=None, method="v4", composer="rules", composer_kw=None, emotion="auto",
                  punct="auto", num_threads=4, scene=True, pitch=True, max_len=20.0, asr_input="best",
-                 enhance_partner_only=True, log=print,
+                 enhance_partner_only=True, asr_mode="local", cloud_asr_kw=None, cloud_chunk=60.0, qwen3_unit="turn",
+                 log=print,
                  **sep_params):
         """asr_input：送进识别的音频——track（v4 分轨）/ mix（原始混音）/ light（原始混音轻度降噪）/
         gtcrn / dpdfnet（原始混音片段过语音增强，默认只用于对话者）/ 逗号组合 /
         预设 best（默认：track,mix,light）、enhance（再加 gtcrn,dpdfnet）。多种时每句取两个模型最一致的一种；
-        原话仍只来自识别结果。"""
+        原话仍只来自识别结果。
+
+        asr_mode：local（默认，逐句本地识别）/ qwen3（整段送云端 Qwen3-ASR 出原话，fa-zh 本地对齐回时间，
+        按分段定说话人；本地识别只做交叉校验）。qwen3 会上传录音，调用方负责隐私检查。"""
+        self.asr_mode = asr_mode
+        if asr_mode not in ("local", "qwen3"):
+            raise ValueError("asr_mode 必须是 local 或 qwen3")
+        if asr_mode == "qwen3":
+            from .align import ForcedAligner
+            from .cloud_asr import Qwen3ASR
+            self.cloud = Qwen3ASR(**(cloud_asr_kw or {}))
+            self.aligner = ForcedAligner(model_dir)
+            self.cloud_chunk = cloud_chunk
+            self.qwen3_unit = qwen3_unit      # turn：按说话人轮次逐段识别（带自身前文）；chunk：整块识别 + fa-zh 对齐
         self.asr_input = asr_input
         self.modes = parse_asr_input(asr_input)
         self.enhancers = {k: _Enhancer(k, model_dir, num_threads) for k in self.modes if k in _Enhancer.FILES}
@@ -205,14 +219,23 @@ class Transcriber:
             if tracks_dir is not None:
                 segments, tracks = load_v4_outputs(tracks_dir, name)
                 src_info = f"读取 {self.method} 输出"
+                bal = Path(tracks_dir) / f"{name}_balanced.wav"
+                balanced = load_audio(bal) if bal.exists() else None
             else:
                 from ..pipeline import Pipeline
                 self.log(f"[transcribe] 1/6 说话人分离（{self.method}）")
                 r = Pipeline(method=self.method, model_dir=self.model_dir, log=self.log, **self.sep_params)(x, 16000)
                 segments, tracks = r.segments, r.tracks
+                balanced = r.balanced
                 src_info = f"现场运行 {self.method}"
         else:
             src_info = "调用方提供"
+            balanced = None
+        if self.asr_mode == "qwen3":
+            if balanced is None:
+                raise ValueError("asr_mode=qwen3 需要平衡录音（现场运行分离，或 tracks_dir 里有 *_balanced.wav）")
+            utts, clips = self._qwen3_utterances(x, balanced, segments, tracks)
+            return self._finish(name, x, utts, clips, tracks, src_info, t_start)
         utts = _timeline.build(segments, tracks, max_len=self.max_len)
         self.log(f"[transcribe] 1/6 时间线：{len(utts)} 句，{len(tracks)} 个说话人（{src_info}）")
         # 2 转写  3 标签
@@ -229,6 +252,122 @@ class Transcriber:
             if len(results) > 1:
                 u.asr["input_candidates"] = {k: {"agreement": r.get("agreement"), "units": len(r.get("units", [])),
                                                  "uncertain": len(r.get("uncertain", []))} for k, r in results.items()}
+        return self._finish(name, x, utts, clips, tracks, src_info, t_start)
+
+    def _qwen3_utterances(self, x, balanced, segments, tracks):
+        """第 2 步（qwen3 模式）：平衡录音按静音切块 → Qwen3-ASR 出原话 → fa-zh 逐字对齐 → 按分段定说话人、分句
+        → 本地两个模型逐句交叉校验（Qwen3 与两个本地模型都对不上的字标为不确定）。"""
+        from difflib import SequenceMatcher
+
+        from .align import build_sentences, tokenize
+        from .cloud_asr import chunk_bounds
+        if self.qwen3_unit == "turn":
+            return self._qwen3_turns(balanced, segments, tracks)
+        bounds = chunk_bounds(balanced, segments, max_sec=self.cloud_chunk)
+        self.log(f"[transcribe] 2/6 云端识别（{self.cloud.name}），{len(bounds)} 块；fa-zh 本地对齐")
+        toks, self.cloud_info = [], []
+        for a, b in bounds:
+            seg = balanced[int(a * 16000):int(b * 16000)]
+            res = self.cloud(seg)
+            tk = tokenize(res["text"])
+            if tk:
+                self.aligner(seg, tk, t0=a)
+            toks += tk
+            self.cloud_info.append({"start": round(a, 2), "end": round(b, 2), "chars": len(res["text"]),
+                                    "emotion": res.get("emotion"), "usage": res.get("usage")})
+        sents = build_sentences(toks, segments, max_len=self.max_len)
+        utts, clips = [], {}
+        for i, s in enumerate(sents):
+            sp = s["speaker"] if s["speaker"] in tracks else ("wearer" if "wearer" in tracks else next(iter(tracks)))
+            u = _timeline.Utterance(f"u{i + 1:03d}", sp, s["start"], max(s["end"], s["start"] + 0.2))
+            lv = [g.level_db for g in segments if g.label == sp and g.start < u.end and g.end > u.start]
+            u.level_db = float(np.median(lv)) if lv else 0.0
+            utts.append(u)
+        for u in utts:
+            u.overlap_with = [(v.speaker, min(u.end, v.end) - max(u.start, v.start)) for v in utts
+                              if v.speaker != u.speaker and min(u.end, v.end) - max(u.start, v.start) > 0.15]
+            u.overlap = bool(u.overlap_with)
+        for u, s in zip(utts, sents):
+            y = _timeline.clip(balanced, u)
+            clips[u.id] = y
+            u.asr = self._cross_check(u, s, y, "fa-zh 强制对齐（整块）")
+        self.log(f"[transcribe] 1/6 时间线：{len(utts)} 句（由云端文字 + 对齐 + 分段生成）")
+        return utts, clips
+
+    def _qwen3_turns(self, balanced, segments, tracks):
+        """按 v3/v4 分段合并出的说话人轮次逐段送 Qwen3-ASR，系统消息附上它自己前几句的识别结果做上下文
+        （不传本地识别）；文字天然落在本段，说话人、时间由分段决定；fa-zh 在短段内给逐字时间。"""
+        from .align import tokenize
+        utts = _timeline.build(segments, tracks, max_len=self.max_len)
+        self.log(f"[transcribe] 2/6 云端识别（{self.cloud.name}），按 {len(utts)} 个说话人轮次逐段识别；fa-zh 逐字对齐")
+        clips, hist, self.cloud_info = {}, [], []
+        names = {"wearer": "佩戴者"}
+        for u in utts:
+            spn = names.get(u.speaker, u.speaker.replace("partner_", "对话者"))
+            y = _timeline.clip(balanced, u)
+            clips[u.id] = y
+            ctx = (f"这是用智能眼镜录下的日常对话中的一段，说话人是{spn}。"
+                   + ("前文：" + "；".join(hist[-4:]) + "。" if hist else ""))
+            try:
+                res = self.cloud(y, ctx)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"[transcribe] {u.id} 云端识别失败（{e}），本句留空")
+                res = {"text": ""}
+            tk = tokenize(res["text"])
+            if tk:
+                self.aligner(y, tk, t0=max(0.0, u.start - 0.12))
+            text = ""
+            for t in tk:
+                if text and t["u"][:1].isascii() and t["u"][:1].isalnum() and text[-1:].isascii() and text[-1:].isalnum():
+                    text += " "
+                text += t["u"] + t["p"]
+            s = {"text": text, "units": [t["u"].lower() for t in tk],
+                 "unit_times": [round(t["start"], 2) for t in tk],
+                 "aligned_ratio": round(float(np.mean([t["aligned"] for t in tk])), 2) if tk else 0.0}
+            u.asr = self._cross_check(u, s, y, "fa-zh 强制对齐（单句）")
+            u.asr["cloud_emotion"] = res.get("emotion")
+            if text:
+                hist.append(f"{spn}：{text}")
+            self.cloud_info.append({"id": u.id, "chars": len(text), "emotion": res.get("emotion")})
+        return utts, clips
+
+    def _cross_check(self, u, s, y, ts_source):
+        from difflib import SequenceMatcher
+
+        from .asr import join_units
+        from .asr import units as _units
+        loc = self.asr(y, max(0.0, u.start - 0.12))
+        P = s["units"]
+        if True:
+
+            def miss(other):
+                m = set()
+                for a, _, n in SequenceMatcher(None, P, other, autojunk=False).get_matching_blocks():
+                    m |= set(range(a, a + n))
+                return set(range(len(P))) - m
+            sv_units = _units(loc.get("sensevoice", ""))
+            bad = sorted(miss(loc.get("units", [])) & miss(sv_units))
+            spans = []
+            for k in bad:
+                if spans and k <= spans[-1][1] + 1:
+                    spans[-1][1] = k + 1
+                else:
+                    spans.append([k, k + 1])
+            pu = loc.get("units", [])
+            agree = 1.0 if not P and not pu else 2 * sum(b.size for b in SequenceMatcher(
+                None, P, pu, autojunk=False).get_matching_blocks()) / max(1, len(P) + len(pu))
+            return {"text": s["text"], "raw": s["text"], "units": P, "unit_times": s["unit_times"],
+                     "unit_times_source": ts_source, "aligned_ratio": s["aligned_ratio"],
+                     "confidence": None, "punct_source": "qwen3-asr",
+                     "primary_name": "Qwen3-ASR", "alt_name": "本地识别（Paraformer，整句）",
+                     "local_paraformer": loc.get("text", ""), "sensevoice": loc.get("sensevoice", ""),
+                     "agreement": round(agree, 3),
+                     "uncertain": [{"unit_start": a, "unit_end": b, "paraformer": join_units(P[a:b]),
+                                    "sensevoice": loc.get("text", "")} for a, b in spans],
+                     "lang": loc.get("lang"), "sv_emotion": loc.get("sv_emotion"), "sv_event": loc.get("sv_event"),
+                     "empty": not P, "input": "balanced"}
+
+    def _finish(self, name, x, utts, clips, tracks, src_info, t_start):
         self.log("[transcribe] 3/6 情绪 / 韵律 / 事件")
         for u in utts:
             if u.asr.get("empty"):
@@ -254,14 +393,17 @@ class Transcriber:
                 key = [u for u in part if u.labels.get("descriptors") or u.asr.get("uncertain")][:6]
                 return [(u.id, clips[u.id]) for u in key]
         info = _compose.compose(utts, roles, scenes, self.llm, audio_for=audio_for, log=self.log)
-        punct = self.asr.punct_source
-        md = _compose.render(name, utts, roles, scenes, info, asr_info=f"，标点：{punct}")
+        punct = "qwen3-asr" if self.asr_mode == "qwen3" else self.asr.punct_source
+        src_words = (f"云端 {self.cloud.name}，fa-zh 对齐，本地 Paraformer / SenseVoice 交叉校验"
+                     if self.asr_mode == "qwen3" else None)
+        md = _compose.render(name, utts, roles, scenes, info, asr_info=f"，标点：{punct}", words_source=src_words)
         # 6 校验
         check = verify(md, utts)
         self.log(f"[transcribe] 6/6 原话校验：{'通过' if check['ok'] else '失败'}，{check['utterances']} 句，"
                  f"{check['checked_words']} 字/词，不确定 {check['uncertain_marks']} 处")
         n = [u for u in utts if not u.asr.get("empty")]
-        meta = {"separation": f"{self.method}（{src_info}）", "punct": punct, "asr_input": self.asr_input, "composer": info["composer"],
+        meta = {"separation": f"{self.method}（{src_info}）", "punct": punct, "asr_mode": self.asr_mode,
+                "cloud_asr": getattr(self, "cloud_info", None), "asr_input": self.asr_input, "composer": info["composer"],
                 "emotion": self.e2v.name if self.e2v else "sensevoice", "seconds": round(time.time() - t_start, 1),
                 "mean_agreement": round(float(np.mean([u.asr["agreement"] for u in n])), 3) if n else None}
         return Transcript(name, utts, roles, scenes, info, md, check, meta)

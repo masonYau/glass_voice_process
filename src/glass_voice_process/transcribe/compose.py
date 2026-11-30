@@ -311,8 +311,9 @@ def _quoted(u, notes):
         if un["unit_end"] <= un["unit_start"]:
             continue
         s, e = pos[un["unit_start"]][0], pos[un["unit_end"] - 1][1]
-        notes.append(f"{u.id} {_fmt_t(u.start)} {speaker_name(u.speaker)}：Paraformer「{un['paraformer']}」，"
-                     f"SenseVoice 听成「{un['sensevoice'] or '（无）'}」")
+        pn, an = a.get("primary_name", "Paraformer"), a.get("alt_name", "SenseVoice")
+        notes.append(f"{u.id} {_fmt_t(u.start)} {speaker_name(u.speaker)}：{pn}「{un['paraformer']}」，"
+                     f"{an} 听成「{un['sensevoice'] or '（无）'}」")
         marks.setdefault(s, []).append("⟦")
         marks.setdefault(e, []).insert(0, f"⟧[^{len(notes)}]")
     ut = a.get("unit_times") or []
@@ -337,9 +338,10 @@ def _quoted(u, notes):
     return "「" + "".join(out) + "」"
 
 
-def render(name, utts, roles, scenes, info, asr_info="") -> str:
+def render(name, utts, roles, scenes, info, asr_info="", words_source=None) -> str:
+    ws = words_source or "Paraformer-zh，SenseVoice 交叉校验"
     lines = [f"# 对话转写：{name}", "",
-             f"> 原话只来自语音识别（Paraformer-zh，SenseVoice 交叉校验）{asr_info}；舞台说明作者：{info['composer']}，"
+             f"> 原话只来自语音识别（{ws}）{asr_info}；舞台说明作者：{info['composer']}，"
              "不改动原话。⟦⟧ 为两个识别模型不一致之处，见文末脚注，需人工复核。", ""]
     who = [f"{speaker_name(sp)}：{r['role']}（置信度 {r['conf']}）" for sp, r in roles.items() if sp != "wearer"]
     if who:

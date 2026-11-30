@@ -75,7 +75,8 @@ def main():
     from glass_voice_process.privacy import is_private
     if not a.allow_cloud:
         sys.exit("会把录音片段和识别文字上传到阿里云，请加 --allow-cloud 确认")
-    if (is_private(a.audio) or is_private(a.transcript)) and not a.allow_real_upload:
+    from glass_voice_process.privacy import real_upload_allowed
+    if (is_private(a.audio) or is_private(a.transcript)) and not (a.allow_real_upload or real_upload_allowed()):
         sys.exit("拒绝：实采录音按项目规定不得上传云端（确需上传请加 --allow-real-upload）")
     key = os.environ.get("DASHSCOPE_API_KEY") or sys.exit("缺少环境变量 DASHSCOPE_API_KEY")
     p = Path(a.transcript)

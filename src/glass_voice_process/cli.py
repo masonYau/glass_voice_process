@@ -84,13 +84,24 @@ def _cmd_download(a):
 def _cmd_transcribe(a):
     from .transcribe import Transcriber
     kw = {}
+    if a.asr_mode == "qwen3":
+        from .privacy import private_paths, real_upload_allowed
+        if not a.allow_cloud:
+            print("--asr-mode qwen3 会把整段录音发到阿里云百炼识别，请加 --allow-cloud 确认", file=sys.stderr)
+            return 2
+        bad = private_paths(list(a.inputs) + [a.tracks_dir])
+        if bad and not (a.allow_real_upload or real_upload_allowed()):
+            print(f"拒绝：实采录音按项目规定不得上传云端：{bad}（确需上传请加 --allow-real-upload，"
+                  "或在本机设环境变量 GLASS_VOICE_ALLOW_REAL_UPLOAD=1）", file=sys.stderr)
+            return 2
     if a.composer == "cloud-omni":
         from .privacy import private_paths
         bad = private_paths(list(a.inputs) + [a.tracks_dir])
         if not a.allow_cloud:
             print("--composer cloud-omni 会把音频和文字发到阿里云，请加 --allow-cloud 确认", file=sys.stderr)
             return 2
-        if bad and not a.allow_real_upload:
+        from .privacy import real_upload_allowed
+        if bad and not (a.allow_real_upload or real_upload_allowed()):
             print(f"拒绝：实采录音按项目规定不得上传云端：{bad}（确需上传请加 --allow-real-upload）", file=sys.stderr)
             return 2
         if bad:
@@ -107,7 +118,9 @@ def _cmd_transcribe(a):
         kw = {"model_path": a.llm_model}
     sep = {"num_partners": a.num_partners} if a.num_partners else {}
     t = Transcriber(a.model_dir, method=a.method, composer=a.composer, composer_kw=kw, emotion=a.emotion,
-                    punct=a.punct, num_threads=a.threads, scene=not a.no_scene, asr_input=a.asr_input, log=quiet if a.quiet else print,
+                    punct=a.punct, num_threads=a.threads, scene=not a.no_scene, asr_input=a.asr_input, asr_mode=a.asr_mode, cloud_chunk=a.cloud_chunk,
+                    qwen3_unit=a.qwen3_unit,
+                    log=quiet if a.quiet else print,
                     **sep)
     files = list(iter_inputs(a.inputs))
     if not files:
@@ -189,6 +202,12 @@ def main(argv=None):
     t.add_argument("--emotion", choices=["auto", "sensevoice", "emotion2vec"], default="auto")
     t.add_argument("--punct", choices=["auto", "model", "sensevoice"], default="auto",
                    help="标点来源：auto（有标点模型用模型，否则从 SenseVoice 对齐）")
+    t.add_argument("--asr-mode", choices=["local", "qwen3"], default="local",
+                   help="local：逐句本地识别（默认）；qwen3：整段送云端 Qwen3-ASR 出原话，fa-zh 本地对齐，本地识别交叉校验")
+    t.add_argument("--qwen3-unit", choices=["turn", "chunk"], default="turn",
+                   help="qwen3：turn = 按说话人轮次逐段识别（默认，文字天然对齐）；chunk = 整块识别再用 fa-zh 对齐")
+    t.add_argument("--cloud-chunk", type=float, default=60.0,
+                   help="qwen3：每次送云端的最长秒数（在静音处切；fa-zh 对齐在短块上更准，默认 60）")
     t.add_argument("--allow-cloud", action="store_true",
                    help="允许 cloud-omni 把音频和文字发到阿里云百炼（API Key 取环境变量 DASHSCOPE_API_KEY）")
     t.add_argument("--allow-real-upload", action="store_true",

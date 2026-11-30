@@ -26,5 +26,10 @@ def is_private(path) -> bool:
     return any(m in p for m in markers())
 
 
+def real_upload_allowed() -> bool:
+    """本机环境变量 GLASS_VOICE_ALLOW_REAL_UPLOAD=1 时，录音所有者已同意实采录音可上传云端（代码默认不允许）。"""
+    return os.environ.get("GLASS_VOICE_ALLOW_REAL_UPLOAD", "").strip() in ("1", "true", "yes")
+
+
 def private_paths(paths) -> list:
     return [str(p) for p in paths if p and is_private(p)]

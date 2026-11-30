@@ -177,7 +177,8 @@ def main():
     from glass_voice_process.audio import load_audio
     from glass_voice_process.privacy import is_private
     srcs = list(a.tracks) if a.tracks else [a.audio]
-    if any(is_private(p) for p in srcs + [a.audio]) and not a.allow_real_upload:
+    from glass_voice_process.privacy import real_upload_allowed
+    if any(is_private(p) for p in srcs + [a.audio]) and not (a.allow_real_upload or real_upload_allowed()):
         sys.exit("拒绝：实采录音按项目规定不得上传云端（确需上传请加 --allow-real-upload）")
     key = os.environ.get("DASHSCOPE_API_KEY") or sys.exit("缺少环境变量 DASHSCOPE_API_KEY")
     xs = [load_audio(p) for p in srcs]

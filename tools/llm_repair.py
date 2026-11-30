@@ -186,7 +186,8 @@ def main():
             sys.exit("--cloud-omni 会把内容上传到阿里云，请加 --allow-cloud 确认")
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
         from glass_voice_process.privacy import private_paths
-        if private_paths(a.inputs + [a.audio]) and not a.allow_real_upload:
+        from glass_voice_process.privacy import real_upload_allowed
+        if private_paths(a.inputs + [a.audio]) and not (a.allow_real_upload or real_upload_allowed()):
             sys.exit("拒绝：实采录音按项目规定不得上传云端（确需上传请加 --allow-real-upload）")
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
         from glass_voice_process.transcribe.compose import CloudOmniChat
