@@ -85,7 +85,8 @@ def _cmd_transcribe(a):
     from .transcribe import Transcriber
     kw = {}
     if a.composer == "cloud-omni":
-        bad = [p for p in a.inputs if "用户侧实采" in str(p)]
+        from .privacy import private_paths
+        bad = private_paths(list(a.inputs) + [a.tracks_dir])
         if not a.allow_cloud:
             print("--composer cloud-omni 会把音频和文字发到阿里云，请加 --allow-cloud 确认", file=sys.stderr)
             return 2

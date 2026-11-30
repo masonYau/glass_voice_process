@@ -137,3 +137,11 @@ def test_cli_refuses_real_recordings_for_cloud(tmp_path):
     p = tmp_path / "用户侧实采" / "a.wav"
     assert main(["transcribe", str(p), "--composer", "cloud-omni"]) == 2                    # 未加 --allow-cloud
     assert main(["transcribe", str(p), "--composer", "cloud-omni", "--allow-cloud"]) == 2   # 实采路径
+
+
+def test_private_markers_from_env(monkeypatch, tmp_path):
+    from glass_voice_process.privacy import is_private
+    f = tmp_path / "outputs_secret" / "a_balanced.wav"
+    assert not is_private(f)
+    monkeypatch.setenv("GLASS_VOICE_PRIVATE_MARKERS", "outputs_secret;other")
+    assert is_private(f) and is_private(tmp_path / "用户侧实采" / "x.wav")
