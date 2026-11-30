@@ -42,6 +42,73 @@ def _mp3_b64(y):
     return "data:audio/mpeg;base64," + base64.b64encode(data).decode(), len(data)
 
 
+def parse_utts(raw):
+    """模型输出可能是 {"utterances": [...]}，也可能直接是 [...]（不带外层对象），两种都接受。"""
+    starts = [i for i in (raw.find("{"), raw.find("[")) if i >= 0]
+    if not starts:
+        raise ValueError("输出里没有 JSON")
+    obj, _ = json.JSONDecoder().raw_decode(raw[min(starts):])
+    if isinstance(obj, list):
+        return [u for u in obj if isinstance(u, dict)]
+    if isinstance(obj, dict):
+        if isinstance(obj.get("utterances"), list):
+            return obj["utterances"]
+        lists = [v for v in obj.values() if isinstance(v, list)]
+        if lists:
+            return lists[0]
+        if "start" in obj:
+            raise ValueError("只解析到单句，输出格式不对")
+    raise ValueError("没有找到句子列表")
+
+
+def keep_block(got, k, n_blocks, bs, cs, ce):
+    out = []
+    for u in got:
+        try:
+            st, en = float(u.get("start", 0)) + bs, float(u.get("end", 0)) + bs
+        except (TypeError, ValueError):
+            continue
+        if cs <= st < ce or (k == n_blocks and st >= ce):
+            out.append({**u, "start": round(st, 1), "end": round(en, 1), "block": k})
+    return out
+
+
+def write_outputs(out, name, model, source, blocks, utts, raws, chunk, overlap):
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / f"{name}_omni_whole.json").write_text(json.dumps(
+        {"model": model, "source": str(source), "blocks": blocks, "chunk": chunk, "overlap": overlap,
+         "utterances": utts, "raw": raws}, ensure_ascii=False, indent=1), encoding="utf-8")
+    lines = [f"# 整段交给 {model}：{name}", "",
+             f"> 分句、说话人、文字全部由云端模型给出，不是本地 ASR。按 {chunk:.0f} s 分块、重叠 {overlap:.0f} s 发送；"
+             "各块的说话人编号由模型分别给出，跨块可能不一致。", ""]
+    for u in utts:
+        m, s2 = divmod(int(u["start"]), 60)
+        lines.append(f"`{m:02d}:{s2:02d}` **{u.get('speaker', '?')}**：「{u.get('text', '')}」")
+    (out / f"{name}_omni_whole.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out / f"{name}_omni_whole.md"
+
+
+def reparse(path):
+    """不重新上传：用已保存的原始输出重新解析一遍（修复解析问题后用）。"""
+    p = Path(path)
+    d = json.loads(p.read_text(encoding="utf-8"))
+    blocks, utts = d["blocks"], []
+    for k, ((bs, be, cs, ce), raw) in enumerate(zip(blocks, d["raw"]), 1):
+        try:
+            got = parse_utts(raw)
+        except Exception as e:  # noqa: BLE001
+            print(f"  块 {k} 解析失败：{e}")
+            got = []
+        kept = keep_block(got, k, len(blocks), bs, cs, ce)
+        utts += kept
+        print(f"  块 {k}：返回 {len(got)} 句，保留 {len(kept)} 句")
+    utts.sort(key=lambda u: u["start"])
+    name = p.name.replace("_omni_whole.json", "")
+    return write_outputs(p.parent, name, d["model"], d.get("source", ""), blocks, utts, d["raw"],
+                         d.get("chunk", 120), d.get("overlap", 10))
+
+
 def _ask(a, key, y):
     data, nbytes = _mp3_b64(y)
     body = {"model": a.model, "stream": False, "modalities": ["text"], "temperature": 0.1,
@@ -57,8 +124,7 @@ def _ask(a, key, y):
             with urllib.request.urlopen(req, timeout=1800) as r:
                 resp = json.loads(r.read())
             raw = resp["choices"][0]["message"]["content"]
-            obj, _ = json.JSONDecoder().raw_decode(raw[raw.index("{"):])
-            return obj.get("utterances", []), raw, resp.get("usage", {}), nbytes
+            return parse_utts(raw), raw, resp.get("usage", {}), nbytes
         except Exception as e:  # noqa: BLE001
             last = e
             print(f"  第 {attempt + 1} 次失败：{e}")
@@ -67,8 +133,8 @@ def _ask(a, key, y):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("audio")
-    ap.add_argument("-o", "--out", required=True)
+    ap.add_argument("audio", help="录音；或配合 --reparse 给已有的 *_omni_whole.json")
+    ap.add_argument("-o", "--out")
     ap.add_argument("--name", help="输出文件名前缀（默认取音频文件名）")
     ap.add_argument("--model", default="qwen3.8-omni-flash")
     ap.add_argument("--base-url", default="https://dashscope.aliyuncs.com/compatible-mode/v1")
@@ -76,8 +142,12 @@ def main():
     ap.add_argument("--overlap", type=float, default=10, help="相邻分块重叠（秒）")
     ap.add_argument("--allow-cloud", action="store_true")
     ap.add_argument("--allow-real-upload", action="store_true")
+    ap.add_argument("--reparse", action="store_true", help="不上传，只用已保存的原始输出重新解析")
     a = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
+    if a.reparse:
+        print(f"已写出 {reparse(a.audio)}")
+        return
     if not a.allow_cloud:
         sys.exit("会把整段录音上传到阿里云，请加 --allow-cloud 确认")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -102,15 +172,9 @@ def main():
     for k, (bs, be, cs, ce) in enumerate(blocks, 1):
         t = time.time()
         got, raw, us, nbytes = _ask(a, key, x[int(bs * 16000):int(be * 16000)])
-        kept = 0
-        for u in got:
-            try:
-                st, en = float(u.get("start", 0)) + bs, float(u.get("end", 0)) + bs
-            except (TypeError, ValueError):
-                continue
-            if cs <= st < ce or (k == len(blocks) and st >= ce):
-                utts.append({**u, "start": round(st, 1), "end": round(en, 1), "block": k})
-                kept += 1
+        kb = keep_block(got, k, len(blocks), bs, cs, ce)
+        utts += kb
+        kept = len(kb)
         raws.append(raw)
         for f in usage:
             usage[f] += us.get(f, 0)
@@ -118,20 +182,8 @@ def main():
               f"返回 {len(got)} 句，保留 {kept} 句")
     utts.sort(key=lambda u: u["start"])
     print(f"音频 {dur:.0f} s，共 {len(utts)} 句，用时 {time.time() - t0:.0f} s，用量 {usage}")
-    out = Path(a.out)
-    out.mkdir(parents=True, exist_ok=True)
-    name = a.name or Path(a.audio).stem
-    (out / f"{name}_omni_whole.json").write_text(json.dumps(
-        {"model": a.model, "source": str(a.audio), "blocks": blocks, "utterances": utts, "raw": raws},
-        ensure_ascii=False, indent=1), encoding="utf-8")
-    lines = [f"# 整段交给 {a.model}：{name}", "",
-             f"> 分句、说话人、文字全部由云端模型给出，不是本地 ASR。按 {a.chunk:.0f} s 分块、重叠 {a.overlap:.0f} s 发送；"
-             "各块的说话人编号由模型分别给出，跨块可能不一致。", ""]
-    for u in utts:
-        m, s2 = divmod(int(u["start"]), 60)
-        lines.append(f"`{m:02d}:{s2:02d}` **{u.get('speaker', '?')}**：「{u.get('text', '')}」")
-    (out / f"{name}_omni_whole.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"已写出 {out / f'{name}_omni_whole.md'}")
+    md = write_outputs(a.out, a.name or Path(a.audio).stem, a.model, a.audio, blocks, utts, raws, a.chunk, a.overlap)
+    print(f"已写出 {md}")
 
 
 if __name__ == "__main__":
