@@ -34,6 +34,22 @@ PROMPT = """这是用智能眼镜录下的一段对话录音（已做过音量�
 """
 
 
+PROMPT_TRACKS = """下面是同一段对话的两条分轨录音，时间完全对齐、长度相同：
+- 音频1：只保留了"佩戴者"（戴眼镜的人）说话的部分，其他时间是静音；
+- 音频2：只保留了"对话者"说话的部分（已放大），其他时间是静音。
+分轨是程序自动做的，偶尔会把另一个人的声音漏进来，以这一轨里主要的声音为准。
+
+请分别听两条音轨，完成：
+1. 把每条音轨里的语音按停顿切成句子，给出每句的开始、结束时间（秒，保留一位小数，以音轨开头为 0）；
+2. 逐字写出每句说的话，保留语气词（嗯、呃、啊、那个、就是）、重复和口误，不要润色或改写；
+   听不清的部分写成"（听不清）"，不要猜；
+3. 理解两人的对话上下文，帮助你听清每一句，但每句只写这条音轨里真正说出的话。
+
+只输出一个 JSON 对象，按开始时间排序，audio 是该句来自的音轨编号（1 或 2）：
+{"utterances": [{"start": 0.0, "end": 3.2, "audio": 1, "text": "……"}, ...]}
+"""
+
+
 def _mp3_b64(y):
     import soundfile as sf
     buf = io.BytesIO()
@@ -109,13 +125,18 @@ def reparse(path):
                          d.get("chunk", 120), d.get("overlap", 10))
 
 
-def _ask(a, key, y):
-    data, nbytes = _mp3_b64(y)
+def _ask(a, key, ys):
+    """ys：一段音频，或分轨模式下 [佩戴者轨, 对话者轨]。"""
+    ys = ys if isinstance(ys, list) else [ys]
+    content, nbytes = [], 0
+    for y in ys:
+        data, nb = _mp3_b64(y)
+        nbytes += nb
+        content.append({"type": "input_audio", "input_audio": {"data": data, "format": "mp3"}})
+    content.append({"type": "text", "text": PROMPT_TRACKS if len(ys) == 2 else PROMPT})
     body = {"model": a.model, "stream": False, "modalities": ["text"], "temperature": 0.1,
             "reasoning_effort": "none", "response_format": {"type": "json_object"},
-            "messages": [{"role": "user", "content": [
-                {"type": "input_audio", "input_audio": {"data": data, "format": "mp3"}},
-                {"type": "text", "text": PROMPT}]}]}
+            "messages": [{"role": "user", "content": content}]}
     req = urllib.request.Request(a.base_url.rstrip("/") + "/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
     last = None
@@ -143,6 +164,8 @@ def main():
     ap.add_argument("--allow-cloud", action="store_true")
     ap.add_argument("--allow-real-upload", action="store_true")
     ap.add_argument("--reparse", action="store_true", help="不上传，只用已保存的原始输出重新解析")
+    ap.add_argument("--tracks", nargs=2, metavar=("WEARER", "PARTNER"),
+                    help="分轨模式：给 v4 的佩戴者分轨和对话者分轨（此时 audio 参数只用于命名）；说话人由音轨决定")
     a = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
     if a.reparse:
@@ -153,11 +176,16 @@ def main():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     from glass_voice_process.audio import load_audio
     from glass_voice_process.privacy import is_private
-    if is_private(a.audio) and not a.allow_real_upload:
+    srcs = list(a.tracks) if a.tracks else [a.audio]
+    if any(is_private(p) for p in srcs + [a.audio]) and not a.allow_real_upload:
         sys.exit("拒绝：实采录音按项目规定不得上传云端（确需上传请加 --allow-real-upload）")
     key = os.environ.get("DASHSCOPE_API_KEY") or sys.exit("缺少环境变量 DASHSCOPE_API_KEY")
-    x = load_audio(a.audio)
-    dur = len(x) / 16000
+    xs = [load_audio(p) for p in srcs]
+    n = min(len(v) for v in xs)
+    xs = [v[:n] for v in xs]
+    dur = n / 16000
+    cut = (lambda s, e: [v[int(s * 16000):int(e * 16000)] for v in xs]) if a.tracks else \
+        (lambda s, e: xs[0][int(s * 16000):int(e * 16000)])
     # 分块：每块 [s, e)，只保留开始时间落在本块"核心区"内的句子，重叠部分交给相邻块
     if a.chunk <= 0 or dur <= a.chunk + a.overlap:
         blocks = [(0.0, dur, 0.0, dur)]
@@ -171,7 +199,11 @@ def main():
     utts, raws, usage = [], [], {"prompt_tokens": 0, "completion_tokens": 0}
     for k, (bs, be, cs, ce) in enumerate(blocks, 1):
         t = time.time()
-        got, raw, us, nbytes = _ask(a, key, x[int(bs * 16000):int(be * 16000)])
+        got, raw, us, nbytes = _ask(a, key, cut(bs, be))
+        if a.tracks:      # 说话人由音轨编号决定，不用模型猜
+            for u in got:
+                tag = str(u.get("audio", "")).strip()
+                u["speaker"] = {"1": "佩戴者", "音频1": "佩戴者", "2": "对话者1", "音频2": "对话者1"}.get(tag, "?")
         kb = keep_block(got, k, len(blocks), bs, cs, ce)
         utts += kb
         kept = len(kb)
