@@ -65,6 +65,10 @@ PROMPT = """你是对话转写稿的舞台说明撰写者。下面是一段录�
 """
 
 
+AUDIO_HINT = ("前面按 [id 的音频] 附有每一句的录音。请以录音本身为主判断说话方式和语气，以及句后有没有笑、叹气、"
+              "咳嗽等声音；下面程序算出的标签只作参考，和你听到的不一致时以录音为准。\n\n")
+
+
 def _timeline_json(utts, roles, scenes):
     items = []
     for u in utts:
@@ -251,7 +255,8 @@ def compose(utts, roles, scenes, llm=None, chunk=12, audio_for=None, log=print, 
             audio = audio_for(part) if audio_for else None
             info["calls"] += 1
             try:
-                got = _parse_json(llm(PROMPT + json.dumps(tl, ensure_ascii=False, indent=1), audio))
+                head = AUDIO_HINT if audio else ""
+                got = _parse_json(llm(head + PROMPT + json.dumps(tl, ensure_ascii=False, indent=1), audio))
             except Exception as e:  # noqa: BLE001
                 got, err = {}, f"批次失败：{e}"
             else:
