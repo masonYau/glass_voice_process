@@ -132,7 +132,8 @@ def test_cloud_omni_requires_explicit_opt_in(monkeypatch):
         compose.CloudOmniChat(allow_remote=True)          # 没有 API Key
 
 
-def test_cli_refuses_real_recordings_for_cloud(tmp_path):
+def test_cli_refuses_real_recordings_for_cloud(tmp_path, monkeypatch):
+    monkeypatch.delenv("GLASS_VOICE_ALLOW_REAL_UPLOAD", raising=False)
     from glass_voice_process.cli import main
     p = tmp_path / "用户侧实采" / "a.wav"
     assert main(["transcribe", str(p), "--composer", "cloud-omni"]) == 2                    # 未加 --allow-cloud
@@ -145,3 +146,11 @@ def test_private_markers_from_env(monkeypatch, tmp_path):
     assert not is_private(f)
     monkeypatch.setenv("GLASS_VOICE_PRIVATE_MARKERS", "outputs_secret;other")
     assert is_private(f) and is_private(tmp_path / "用户侧实采" / "x.wav")
+
+
+def test_context_leak_detection():
+    from glass_voice_process.transcribe import is_context_leak
+    assert is_context_leak("这是用智能眼镜录下的日常对话中的一段，说话人是对话者1。")
+    assert is_context_leak("这导致是不是这个。", ["佩戴者：这导致，是不是这个？"])
+    assert not is_context_leak("嗯。", ["佩戴者：嗯。"])
+    assert not is_context_leak("加个风扇就好了。", ["佩戴者：这里通风不好。"])

@@ -119,7 +119,7 @@ def _cmd_transcribe(a):
     sep = {"num_partners": a.num_partners} if a.num_partners else {}
     t = Transcriber(a.model_dir, method=a.method, composer=a.composer, composer_kw=kw, emotion=a.emotion,
                     punct=a.punct, num_threads=a.threads, scene=not a.no_scene, asr_input=a.asr_input, asr_mode=a.asr_mode, cloud_chunk=a.cloud_chunk,
-                    qwen3_unit=a.qwen3_unit,
+                    qwen3_unit=a.qwen3_unit, qwen3_context=a.qwen3_context,
                     log=quiet if a.quiet else print,
                     **sep)
     files = list(iter_inputs(a.inputs))
@@ -206,6 +206,8 @@ def main(argv=None):
                    help="local：逐句本地识别（默认）；qwen3：整段送云端 Qwen3-ASR 出原话，fa-zh 本地对齐，本地识别交叉校验")
     t.add_argument("--qwen3-unit", choices=["turn", "chunk"], default="turn",
                    help="qwen3：turn = 按说话人轮次逐段识别（默认，文字天然对齐）；chunk = 整块识别再用 fa-zh 对齐")
+    t.add_argument("--qwen3-context", action="store_true",
+                   help="qwen3 turn：附上前几句作上下文（默认关：几乎没有语音的片段上模型会照抄上下文）")
     t.add_argument("--cloud-chunk", type=float, default=60.0,
                    help="qwen3：每次送云端的最长秒数（在静音处切；fa-zh 对齐在短块上更准，默认 60）")
     t.add_argument("--allow-cloud", action="store_true",

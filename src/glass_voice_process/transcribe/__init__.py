@@ -76,6 +76,15 @@ def load_v4_outputs(tracks_dir, stem):
     return segs, tracks
 
 
+def is_context_leak(text: str, history=()) -> bool:
+    """Qwen3-ASR 在几乎没有语音的片段上可能把 system 上下文当成识别结果输出：含提示词，或整句照抄前文。"""
+    from .asr import units
+    if any(k in text for k in ("智能眼镜录下", "说话人是", "前文：")):
+        return True
+    t = units(text)
+    return len(t) >= 5 and any(t == units(h.split("：", 1)[-1]) for h in history)
+
+
 ASR_INPUTS = ("track", "mix", "light", "gtcrn", "dpdfnet")
 PRESETS = {"best": ("track", "mix", "light"), "enhance": ("track", "mix", "light", "gtcrn", "dpdfnet")}
 
@@ -168,6 +177,7 @@ class Transcriber:
     def __init__(self, model_dir=None, method="v4", composer="rules", composer_kw=None, emotion="auto",
                  punct="auto", num_threads=4, scene=True, pitch=True, max_len=20.0, asr_input="best",
                  enhance_partner_only=True, asr_mode="local", cloud_asr_kw=None, cloud_chunk=60.0, qwen3_unit="turn",
+                 qwen3_context=False,
                  log=print,
                  **sep_params):
         """asr_input：送进识别的音频——track（v4 分轨）/ mix（原始混音）/ light（原始混音轻度降噪）/
@@ -186,6 +196,7 @@ class Transcriber:
             self.cloud = Qwen3ASR(**(cloud_asr_kw or {}))
             self.aligner = ForcedAligner(model_dir)
             self.cloud_chunk = cloud_chunk
+            self.qwen3_context = qwen3_context
             self.qwen3_unit = qwen3_unit      # turn：按说话人轮次逐段识别（带自身前文）；chunk：整块识别 + fa-zh 对齐
         self.asr_input = asr_input
         self.modes = parse_asr_input(asr_input)
@@ -307,9 +318,12 @@ class Transcriber:
             y = _timeline.clip(balanced, u)
             clips[u.id] = y
             ctx = (f"这是用智能眼镜录下的日常对话中的一段，说话人是{spn}。"
-                   + ("前文：" + "；".join(hist[-4:]) + "。" if hist else ""))
+                   + ("前文：" + "；".join(hist[-4:]) + "。" if hist else "")) if self.qwen3_context else None
             try:
                 res = self.cloud(y, ctx)
+                if ctx and is_context_leak(res["text"], hist[-4:]):
+                    self.log(f"[transcribe] {u.id} 识别结果疑似照抄上下文，去掉上下文重识别")
+                    res = self.cloud(y, None)
             except Exception as e:  # noqa: BLE001
                 self.log(f"[transcribe] {u.id} 云端识别失败（{e}），本句留空")
                 res = {"text": ""}
