@@ -26,6 +26,10 @@ results*/
 compare*.html
 .env
 *.token
+.plan-b-cache/
+*_transcript.json
+*_transcript.md
+*_verify.json
 
 # ---- Python ----
 __pycache__/

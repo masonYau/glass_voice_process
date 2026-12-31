@@ -3,8 +3,21 @@
 智能眼镜录音预处理：把**佩戴者**（嘴离麦克风几厘米，很响）和**对话者**（1~2 m 外，常常只比底噪高 5~15 dB）分开，并把两者拉到相近的音量。
 
 - 三种方法可选：**v3**、**v4**（默认，推荐）、**v5**（Codex 方法）
-- 纯本地离线推理（onnxruntime），不需要 GPU，不需要 HuggingFace token，录音不离开本机
+- 音频预处理使用本地推理（onnxruntime），不需要 GPU 或 HuggingFace token。可选的云端转写需要单独授权。
 - Python API 与命令行两种用法；输出平衡后的混音、每个说话人的分轨、分段表
+
+## 方案 B · 国产模型高质量融合转写
+
+`glass-voice transcribe-b` 直接读取原始录音，自动生成 v3 调音，分别交给千问 ASR 和豆包，再由豆包结合两路音频复核。输出按时间和说话人排列的 Markdown、包含四路候选的 JSON 和文字校验结果。
+
+安装后，先准备本地 v3 模型，并在系统环境中配置 `DASHSCOPE_API_KEY`、`ARK_API_KEY`。以下第二条命令会向百炼和火山方舟提交音频，可能产生费用。
+
+```bash
+glass-voice download-models --only silero_vad campplus
+glass-voice transcribe-b input.wav -o outputs_plan_b --allow-cloud
+```
+
+已有历史缓存可用 `--cache-only` 离线复现。查看[方案 B 使用说明](docs/plan-b.md)了解隐私保护、复用调音、断点续跑和 Python API。现有 `transcribe` 默认行为保持不变。
 
 ## 三种方法
 

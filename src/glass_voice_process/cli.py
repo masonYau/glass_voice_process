@@ -5,6 +5,7 @@
   glass-voice transcribe <输入...> -o <输出目录> [--tracks-dir v4输出目录] [--composer rules|openai|transformers|omni]
                                 对话转写：原话（ASR）+ 场景/情绪/语气舞台说明，并逐字校验
   glass-voice verify <稿.md> <稿.json>   重新校验（例如人工改过稿子之后）
+  glass-voice transcribe-b <输入...> -o <输出目录> --allow-cloud   原声和 v3 四路识别，豆包复听
 """
 from __future__ import annotations
 
@@ -151,6 +152,51 @@ def _cmd_verify(a):
     return 0 if c["ok"] else 1
 
 
+def _cmd_plan_b(a):
+    from pathlib import Path
+
+    from .plan_b import PlanBConfig, PlanBError, transcribe_b
+    from .privacy import private_paths, real_upload_allowed
+
+    files = list(iter_inputs(a.inputs))
+    if not files or any(not p.is_file() for p in files):
+        print("请提供存在的录音文件或包含录音的目录", file=sys.stderr)
+        return 2
+    if len({p.stem.casefold() for p in files}) != len(files):
+        print("输入文件同名，无法区分输出，请分开运行", file=sys.stderr)
+        return 2
+    if not a.cache_only and not a.allow_cloud:
+        print("请加 --allow-cloud 允许上传到百炼和火山方舟，或用 --cache-only 离线回放", file=sys.stderr)
+        return 2
+    if a.allow_cloud and private_paths([*a.inputs, *files, a.tracks_dir]) and not (
+            a.allow_real_upload or real_upload_allowed()):
+        print("拒绝上传实采录音，仅获录音所有者同意时可加 --allow-real-upload", file=sys.stderr)
+        return 2
+    try:
+        cfg = PlanBConfig(ark_model=a.ark_model, asr_model=a.asr_model, workers=a.workers,
+                          chunk=a.chunk, retries=a.retries, timeout=a.timeout)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    for p in files:
+        try:
+            result = transcribe_b(p, config=cfg, tracks_dir=a.tracks_dir, model_dir=a.model_dir,
+                                  cache_dir=a.cache_dir or Path(a.out) / ".plan-b-cache",
+                                  cache_only=a.cache_only, allow_cloud=a.allow_cloud,
+                                  allow_real_upload=a.allow_real_upload, log=quiet if a.quiet else print)
+            paths = result.save(a.out)
+        except (PlanBError, ValueError, OSError, RuntimeError, KeyError) as exc:
+            print(f"{p.name} 处理失败：{exc}", file=sys.stderr)
+            return 1
+        meta = result.meta
+        print(f"{paths['markdown']}  {len(result.utterances)} 句，缓存命中 {meta['cache_hits']} 次，"
+              f"HTTP 请求 {meta['http_requests']} 次，耗时 {meta['seconds']} 秒")
+        if not result.check["ok"]:
+            print(f"文字一致性校验失败，详见 {paths['verify']}", file=sys.stderr)
+            return 1
+    return 0
+
+
 def _cmd_models(a):
     d = models.model_dir(a.dir)
     print(f"模型目录：{d}")
@@ -222,6 +268,25 @@ def main(argv=None):
     t.add_argument("--model-dir")
     t.add_argument("-q", "--quiet", action="store_true")
     t.set_defaults(func=_cmd_transcribe)
+    from .plan_b import PlanBConfig
+    b = sub.add_parser("transcribe-b", help="方案 B：原声和 v3 分别交给千问、豆包，豆包复听定稿")
+    b.add_argument("inputs", nargs="+", help="原始录音文件或目录")
+    b.add_argument("-o", "--out", default="outputs_plan_b", help="转录输出目录")
+    b.add_argument("--tracks-dir", help="复用 process -m v3 的输出目录，默认现场跑 v3")
+    b.add_argument("--model-dir", help="现场跑 v3 时的本地模型目录")
+    b.add_argument("--cache-dir", help="响应缓存目录，默认输出目录下 .plan-b-cache")
+    mode = b.add_mutually_exclusive_group()
+    mode.add_argument("--cache-only", action="store_true", help="仅读取已有缓存，缺失即报错，绝不联网")
+    mode.add_argument("--allow-cloud", action="store_true", help="允许向百炼和火山方舟上传音频及向方舟提交候选文字")
+    b.add_argument("--allow-real-upload", action="store_true", help="另行允许上传已获同意的实采录音")
+    b.add_argument("--ark-model", default=PlanBConfig.ark_model, help="方舟豆包模型或接入点")
+    b.add_argument("--asr-model", default=PlanBConfig.asr_model, help="百炼千问 ASR 模型")
+    b.add_argument("--chunk", type=float, default=PlanBConfig.chunk, help="最长块秒数，默认 35")
+    b.add_argument("--workers", type=int, default=PlanBConfig.workers, help="块内并发数，1 到 4")
+    b.add_argument("--timeout", type=float, default=PlanBConfig.timeout, help="请求超时秒数")
+    b.add_argument("--retries", type=int, default=PlanBConfig.retries, help="瞬时错误重试次数，0 到 5")
+    b.add_argument("-q", "--quiet", action="store_true")
+    b.set_defaults(func=_cmd_plan_b)
     v = sub.add_parser("verify", help="重新校验转写稿的原话")
     v.add_argument("markdown")
     v.add_argument("json")

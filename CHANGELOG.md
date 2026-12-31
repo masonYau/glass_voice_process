@@ -2,6 +2,8 @@
 
 ## 0.2.0（未发布）
 
+- 增加 `glass-voice transcribe-b` 及 `glass_voice_process.plan_b.transcribe_b`。将 F5 原声 / v3 四路识别、豆包复听和文字校验接入正式命令，支持云端授权、离线缓存回放及失败续跑。见 [方案 B](docs/plan-b.md)。
+
 - 新增 `glass_voice_process.transcribe` 与命令 `glass-voice transcribe | verify`：六步对话转写（对齐分段 → Paraformer-zh 转写 + SenseVoice 交叉校验 → 情绪/韵律/事件 → 场景与角色 → 舞台说明组稿 → 原话逐字校验）。原话只来自 ASR，舞台说明作者可选规则 / 本机大模型 / Qwen2.5-Omni。
 - `download-models` 增加 `paraformer_zh`、`sensevoice`、`punct`、`ced`。
 
