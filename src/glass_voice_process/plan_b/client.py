@@ -87,7 +87,17 @@ class Client:
                 with opener.open(req, timeout=self.timeout) as r:
                     return json.loads(r.read())
             except urllib.error.HTTPError as exc:
-                exc.close()
+                with exc:
+                    if url == DASH and exc.code == 400:
+                        # 百炼在没有识别出词时也可能返回 400。仅归一化明确的无词响应。
+                        try:
+                            detail = json.loads(exc.read(4096))
+                        except (ValueError, OSError):
+                            detail = None
+                        if (isinstance(detail, dict) and detail.get("code") == "CLIENT_ERROR"
+                                and detail.get("message") == "ASR_RESPONSE_HAVE_NO_WORDS"):
+                            return {"output": {"sentence": None, "text": ""},
+                                    "reason": "ASR_RESPONSE_HAVE_NO_WORDS"}
                 error = f"HTTP {exc.code}"
                 if exc.code not in (408, 429, 500, 502, 503, 504):
                     raise PlanBError(error) from None

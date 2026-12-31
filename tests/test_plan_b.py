@@ -1,4 +1,5 @@
 """方案 B 全程使用合成信号和本地假响应，禁止测试访问云端。"""
+import io
 import json
 import urllib.error
 from types import SimpleNamespace
@@ -187,6 +188,39 @@ def test_parsing():
     with pytest.raises(PlanBError):
         _parse_ark(r)
     assert _parse_ark({"choices": [{"message": {"content": '{"utterances":[]}'}}]}) == []
+
+
+def test_qwen_no_words_is_an_empty_cached_candidate(monkeypatch, tmp_path):
+    class Opener:
+        def open(self, req, timeout):
+            data = b'{"code":"CLIENT_ERROR","message":"ASR_RESPONSE_HAVE_NO_WORDS"}'
+            raise urllib.error.HTTPError(DASH, 400, "Bad Request", {}, io.BytesIO(data))
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *_: Opener())
+    client = Client(tmp_path, cache_only=False, timeout=1, retries=2)
+    assert client.call(DASH, {}, _parse_qwen) == []
+    assert client.requests == 1
+    offline_client = Client(tmp_path, cache_only=True, timeout=1, retries=0)
+    assert offline_client.call(DASH, {}, _parse_qwen) == []
+    assert offline_client.hits == 1 and offline_client.requests == 0
+
+
+@pytest.mark.parametrize("url, data", [
+    (DASH, b"bad request"),
+    (DASH, b'{"code":"CLIENT_ERROR","message":"other error"}'),
+    (DASH, b'{"code":"OTHER","message":"ASR_RESPONSE_HAVE_NO_WORDS"}'),
+    (ARK, b'{"code":"CLIENT_ERROR","message":"ASR_RESPONSE_HAVE_NO_WORDS"}'),
+])
+def test_other_bad_requests_still_fail(monkeypatch, tmp_path, url, data):
+    class Opener:
+        def open(self, req, timeout):
+            raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(data))
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *_: Opener())
+    client = Client(tmp_path, cache_only=False, timeout=1, retries=2)
+    with pytest.raises(PlanBError, match="^HTTP 400$"):
+        client.call(url, {}, _parse_qwen if url == DASH else _parse_ark)
+    assert client.requests == 1 and not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("status, expected", [(401, 1), (429, 3), (503, 3)])
